@@ -1,4 +1,6 @@
-//! Fallback order, cache and authentication, against a fake MOTIS and a fake Google.
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+//! Fallback order, the miss rule, what Google may be asked, authentication and errors, against a fake MOTIS
+//! and a fake Google. No live Google call anywhere.
 
 use axum::Router;
 use axum::body::Body;
@@ -30,37 +32,64 @@ fn json_resp(status: u16, v: Value) -> Response {
     r
 }
 
-fn plan_hit() -> Value {
-    json!({"requestParameters": {}, "debugOutput": {}, "from": {}, "to": {}, "direct": [{"duration": 100, "legs": []}], "itineraries": [{"duration": 100, "legs": []}], "previousPageCursor": "", "nextPageCursor": ""})
+fn plan_with(direct: usize, itineraries: usize) -> Value {
+    let it = json!({"duration": 100, "legs": []});
+    json!({"requestParameters": {}, "debugOutput": {}, "from": {}, "to": {}, "direct": vec![it.clone(); direct], "itineraries": vec![it; itineraries], "previousPageCursor": "", "nextPageCursor": ""})
 }
 
-fn plan_miss() -> Value {
-    json!({"requestParameters": {}, "debugOutput": {}, "from": {}, "to": {}, "direct": [], "itineraries": [], "previousPageCursor": "", "nextPageCursor": ""})
-}
-
-/// Fake MOTIS: a plan answers only when the degraded parameters are present (or `ok=1`).
+/// Fake MOTIS. A plan misses unless a marker or the degraded parameters are present:
+/// `ok=1` both arrays full, `dir=1` only `direct`, `BIKE` access (transit) or `CAR_DROPOFF` (street) answer.
 async fn fake_motis(c: Arc<Counts>) -> String {
     serve(Router::new().fallback(move |uri: Uri| {
         let c = c.clone();
         async move {
             c.motis.fetch_add(1, SeqCst);
-            let q = uri.query().unwrap_or("");
+            let q = uri.query().unwrap_or("").to_string();
             match uri.path() {
                 "/api/v6/plan" => {
-                    let transit = !q.contains("transitModes=&") && !q.ends_with("transitModes=");
-                    let ok = q.contains("ok=1")
-                        || (transit && q.contains("preTransitModes=BIKE"))
-                        || (!transit && q.contains("CAR_DROPOFF"));
-                    json_resp(200, if ok { plan_hit() } else { plan_miss() })
-                }
-                "/api/v1/geocode" => json_resp(
-                    200,
-                    if q.contains("known") {
-                        json!([{"id": "m1", "name": "Known", "lat": 1.0, "lon": 2.0}])
+                    let street = q.contains("transitModes=&")
+                        || q.ends_with("transitModes=")
+                        || q.contains("maxTravelTime=1&")
+                        || q.ends_with("maxTravelTime=1");
+                    if q.contains("ok=1") {
+                        json_resp(200, plan_with(1, 1))
+                    } else if q.contains("dir=1") {
+                        json_resp(200, plan_with(1, 0))
+                    } else if (!street && q.contains("preTransitModes=BIKE"))
+                        || (street && q.contains("CAR_DROPOFF"))
+                    {
+                        json_resp(
+                            200,
+                            if street {
+                                plan_with(1, 0)
+                            } else {
+                                plan_with(0, 1)
+                            },
+                        )
                     } else {
-                        json!([])
-                    },
-                ),
+                        json_resp(200, plan_with(0, 0))
+                    }
+                }
+                "/api/v1/geocode" if q.contains("cnvgFinal") => {
+                    json_resp(400, json!({"error": "cnvgFinal leaked to MOTIS"}))
+                }
+                "/api/v1/geocode" => {
+                    let mut r = json_resp(
+                        200,
+                        if q.contains("known") {
+                            json!([{"id": "m1", "name": "Known", "lat": 1.0, "lon": 2.0}])
+                        } else {
+                            json!([])
+                        },
+                    );
+                    r.headers_mut()
+                        .insert("cache-control", "max-age=5".parse().unwrap());
+                    r
+                }
+                "/api/v1/reverse-geocode" if q.contains("slow") => {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    json_resp(200, json!([]))
+                }
                 "/api/v1/reverse-geocode" => json_resp(200, json!([])),
                 _ => json_resp(404, json!({})),
             }
@@ -71,7 +100,7 @@ async fn fake_motis(c: Arc<Counts>) -> String {
 
 fn google_route() -> Value {
     json!({"routes": [{"duration": "1200s", "distanceMeters": 15000, "legs": [{"steps": [
-        {"travelMode": "DRIVE", "staticDuration": "1200s", "distanceMeters": 15000, "polyline": {"encodedPolyline": "_p~iF~ps|U_ulLnnqC"},
+        {"travelMode": "DRIVE", "staticDuration": "1200s", "distanceMeters": 15000,
          "startLocation": {"latLng": {"latitude": 47.0, "longitude": 8.0}}, "endLocation": {"latLng": {"latitude": 47.1, "longitude": 8.1}}}]}]}]})
 }
 
@@ -95,8 +124,9 @@ async fn fake_google(c: Arc<Counts>) -> (String, String) {
         async move {
             c.google.fetch_add(1, SeqCst);
             let q = uri.query().unwrap_or("");
+            assert!(q.contains("components=country%3ACH%7Ccountry%3ALI"), "geocoding is restricted to CH and LI: {q}");
             if q.contains("key=ok") {
-                json_resp(200, json!({"status": "OK", "results": [{"formatted_address": "Somewhere 1", "place_id": "p1", "types": ["street_address"], "geometry": {"location": {"lat": 47.0, "lng": 8.0}}, "address_components": []}]}))
+                json_resp(200, json!({"status": "OK", "results": [{"formatted_address": "Somewhere 1", "place_id": "p1", "types": ["street_address"], "geometry": {"location": {"lat": 47.0, "lng": 8.0}, "location_type": "RANGE_INTERPOLATED"}, "address_components": []}]}))
             } else if q.contains("key=empty") {
                 json_resp(200, json!({"status": "ZERO_RESULTS", "results": []}))
             } else {
@@ -115,6 +145,10 @@ struct Rig {
 }
 
 async fn rig(google_key: Option<&str>, tokens: Option<&str>) -> Rig {
+    rig_with(google_key, tokens, 60).await
+}
+
+async fn rig_with(google_key: Option<&str>, tokens: Option<&str>, timeout_secs: u64) -> Rig {
     static N: AtomicUsize = AtomicUsize::new(0);
     let counts = Arc::new(Counts::default());
     let motis = fake_motis(counts.clone()).await;
@@ -126,6 +160,7 @@ async fn rig(google_key: Option<&str>, tokens: Option<&str>) -> Rig {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let mut cfg = Config::new(&motis);
+    cfg.timeout_secs = timeout_secs;
     cfg.google_routes_url = routes;
     cfg.google_geocode_url = geo;
     if let Some(k) = google_key {
@@ -140,114 +175,201 @@ async fn rig(google_key: Option<&str>, tokens: Option<&str>) -> Rig {
     Rig { cnvg, counts, dir }
 }
 
-async fn get(url: &str, bearer: Option<&str>) -> (u16, Option<String>, String) {
-    let mut r = reqwest::Client::new().get(url);
-    if let Some(b) = bearer {
-        r = r.bearer_auth(b);
-    }
-    let r = r.send().await.unwrap();
-    let st = r.status().as_u16();
-    let src = r
-        .headers()
-        .get("cnvg-source")
-        .map(|v| v.to_str().unwrap().to_string());
-    (st, src, r.text().await.unwrap())
+struct Answer {
+    status: u16,
+    source: Option<String>,
+    headers: reqwest::header::HeaderMap,
+    body: String,
 }
 
+async fn get_with(url: &str, auth: Option<&str>) -> Answer {
+    let mut r = reqwest::Client::new().get(url);
+    if let Some(a) = auth {
+        r = r.header("authorization", a);
+    }
+    let r = r.send().await.unwrap();
+    Answer {
+        status: r.status().as_u16(),
+        source: r
+            .headers()
+            .get("cnvg-source")
+            .map(|v| v.to_str().unwrap().to_string()),
+        headers: r.headers().clone(),
+        body: r.text().await.unwrap(),
+    }
+}
+
+async fn get(url: &str) -> Answer {
+    get_with(url, None).await
+}
+
+const P: &str = "/api/v6/plan?fromPlace=47.0,8.0&toPlace=47.1,8.1&time=2027-03-01T07:00:00Z";
 const TRANSIT: &str = "/api/v6/plan?fromPlace=47.0,8.0&toPlace=47.1,8.1&time=2027-03-01T07:00:00Z";
 const CAR: &str = "/api/v6/plan?fromPlace=47.0,8.0&toPlace=47.1,8.1&transitModes=&directModes=CAR&time=2027-03-01T07:00:00Z";
 
 #[tokio::test]
-async fn other_paths_are_404() {
-    let r = rig(None, None).await;
+async fn other_paths_are_404_and_health_and_attribution_touch_nothing() {
+    let r = rig(Some("ok"), None).await;
     assert_eq!(
-        get(&format!("{}/api/v6/stoptimes?stopId=x", r.cnvg), None)
+        get(&format!("{}/api/v6/stoptimes?stopId=x", r.cnvg))
             .await
-            .0,
+            .status,
         404
     );
-    assert_eq!(get(&format!("{}/", r.cnvg), None).await.0, 404);
+    assert_eq!(get(&format!("{}/", r.cnvg)).await.status, 404);
+    let h = get(&format!("{}/health", r.cnvg)).await;
+    assert_eq!((h.status, h.body.as_str()), (200, "ok\n"));
+    let a = get(&format!("{}/attribution", r.cnvg)).await;
+    let v: Value = serde_json::from_str(&a.body).unwrap();
+    assert_eq!(a.status, 200);
+    assert!(
+        v["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["id"] == "osm")
+    );
     assert_eq!(
-        r.counts.motis.load(SeqCst),
-        0,
-        "unknown paths never reach MOTIS"
+        (r.counts.motis.load(SeqCst), r.counts.google.load(SeqCst)),
+        (0, 0)
     );
 }
 
 #[tokio::test]
-async fn pass_through_is_unchanged_and_never_calls_google() {
+async fn pass_through_is_unchanged_with_headers_and_never_calls_google() {
     let r = rig(Some("ok"), None).await;
-    let (st, src, body) = get(&format!("{}{TRANSIT}&ok=1", r.cnvg), None).await;
-    assert_eq!((st, src.as_deref()), (200, Some("motis")));
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), plan_hit());
-    let (_, src, body) = get(&format!("{}/api/v1/geocode?text=known", r.cnvg), None).await;
-    assert_eq!(src.as_deref(), Some("motis"));
-    assert!(body.contains("Known"));
-    let (_, src, body) = get(
-        &format!("{}/api/v1/reverse-geocode?place=47,8", r.cnvg),
-        None,
-    )
-    .await;
+    let a = get(&format!("{}{TRANSIT}&ok=1", r.cnvg)).await;
+    assert_eq!((a.status, a.source.as_deref()), (200, Some("motis")));
     assert_eq!(
-        (src.as_deref(), body.as_str()),
-        (Some("motis"), "[]"),
-        "reverse geocode has no fallback"
+        serde_json::from_str::<Value>(&a.body).unwrap(),
+        plan_with(1, 1)
+    );
+    let g = get(&format!("{}/api/v1/geocode?text=known", r.cnvg)).await;
+    assert_eq!(g.source.as_deref(), Some("motis"));
+    assert!(g.body.contains("Known"));
+    assert_eq!(
+        g.headers.get("cache-control").unwrap(),
+        "max-age=5",
+        "MOTIS's caching headers survive"
+    );
+    let rev = get(&format!("{}/api/v1/reverse-geocode?place=47,8", r.cnvg)).await;
+    assert_eq!(
+        (rev.source.as_deref(), rev.body.as_str()),
+        (Some("motis"), "[]")
     );
     assert_eq!(r.counts.google.load(SeqCst), 0);
 }
 
 #[tokio::test]
-async fn google_answers_first_and_is_cached_under_the_normalised_request() {
+async fn the_miss_rule_follows_what_was_requested() {
     let r = rig(Some("ok"), None).await;
-    let (_, src, body) = get(&format!("{}{CAR}", r.cnvg), None).await;
-    assert_eq!(src.as_deref(), Some("google"));
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["direct"][0]["legs"][0]["mode"], "CAR");
-    assert_eq!(v["direct"][0]["duration"], 1200);
-    assert_eq!(r.counts.google.load(SeqCst), 1);
-    // Same request, parameters reordered and coordinates differing below a metre: served from the cache.
-    let again = "/api/v6/plan?time=2027-03-01T07:00:00Z&directModes=CAR&transitModes=&toPlace=47.100001,8.1&fromPlace=47.0,8.000001";
-    let (_, src, _) = get(&format!("{}{again}", r.cnvg), None).await;
-    assert_eq!(src.as_deref(), Some("google"));
+    // A transit request answered with only a street route is an answer.
+    let a = get(&format!("{}{TRANSIT}&dir=1", r.cnvg)).await;
+    assert_eq!(a.source.as_deref(), Some("motis"));
+    // A street-only request (either convention) answered with `direct` is a hit; `itineraries` is never a miss reason.
+    for q in [
+        "transitModes=&directModes=CAR&dir=1",
+        "maxTravelTime=1&directModes=CAR&dir=1",
+    ] {
+        let a = get(&format!(
+            "{}/api/v6/plan?fromPlace=47.0,8.0&toPlace=47.1,8.1&{q}",
+            r.cnvg
+        ))
+        .await;
+        assert_eq!(a.source.as_deref(), Some("motis"), "{q}");
+    }
     assert_eq!(
         r.counts.google.load(SeqCst),
-        1,
-        "cache hit, no second Google call"
+        0,
+        "no Google call for answered requests"
     );
-    // A different request is a miss.
-    get(&format!("{}{CAR}&arriveBy=true", r.cnvg), None).await;
-    assert_eq!(r.counts.google.load(SeqCst), 2);
+    // nixgeo's convention misses only when `direct` is empty, and then asks for a street route, not transit.
+    let a = get(&format!("{}/api/v6/plan?fromPlace=47.0,8.0&toPlace=47.1,8.1&maxTravelTime=1&directModes=CAR&time=2027-03-01T07:00:00Z", r.cnvg)).await;
+    assert_eq!(a.source.as_deref(), Some("google"));
+    let v: Value = serde_json::from_str(&a.body).unwrap();
+    assert_eq!(v["direct"][0]["legs"][0]["mode"], "CAR");
+}
+
+#[tokio::test]
+async fn google_answers_first_and_nothing_is_cached_or_geometric() {
+    let r = rig(Some("ok"), None).await;
+    let a = get(&format!("{}{CAR}", r.cnvg)).await;
+    assert_eq!(a.source.as_deref(), Some("google"));
+    assert_eq!(a.headers.get("cache-control").unwrap(), "no-store");
+    let v: Value = serde_json::from_str(&a.body).unwrap();
+    assert_eq!(
+        (
+            v["direct"][0]["legs"][0]["mode"].as_str(),
+            v["direct"][0]["duration"].as_i64(),
+            v["cnvgSource"].as_str()
+        ),
+        (Some("CAR"), Some(1200), Some("google"))
+    );
+    assert_eq!(v["direct"][0]["legs"][0]["source"], "google");
+    assert_eq!(v["direct"][0]["legs"][0]["legGeometry"]["length"], 0);
+    assert_eq!(r.counts.google.load(SeqCst), 1);
+    get(&format!("{}{CAR}", r.cnvg)).await;
+    assert_eq!(
+        r.counts.google.load(SeqCst),
+        2,
+        "no cache: Google's terms allow none of this content"
+    );
+}
+
+#[tokio::test]
+async fn google_is_not_asked_for_constraints_it_cannot_honour() {
+    let r = rig(Some("ok"), None).await;
+    for extra in [
+        "pedestrianProfile=WHEELCHAIR",
+        "transitModes=RAIL",
+        "maxTransfers=0",
+        "via=47,8",
+        "searchWindow=7200",
+        "junk=1",
+    ] {
+        let a = get(&format!("{}{TRANSIT}&{extra}", r.cnvg)).await;
+        assert_ne!(a.source.as_deref(), Some("google"), "{extra}");
+    }
+    assert_eq!(r.counts.google.load(SeqCst), 0);
+    // The bike variant respects the caller's own access modes and profile.
+    let a = get(&format!("{}{TRANSIT}&pedestrianProfile=WHEELCHAIR", r.cnvg)).await;
+    assert_eq!(a.source.as_deref(), Some("motis"));
+    assert_eq!(
+        get(&format!("{}{TRANSIT}&preTransitModes=CAR_PARKING", r.cnvg))
+            .await
+            .source
+            .as_deref(),
+        Some("motis")
+    );
 }
 
 #[tokio::test]
 async fn quota_refusal_falls_through_without_retry() {
     let r = rig(Some("quota"), None).await;
-    let (_, src, _) = get(&format!("{}{CAR}", r.cnvg), None).await;
-    assert_eq!(src.as_deref(), Some("motis-car-dropoff"));
-    let (_, src, _) = get(&format!("{}{TRANSIT}", r.cnvg), None).await;
-    assert_eq!(src.as_deref(), Some("motis-bike-access"));
+    assert_eq!(
+        get(&format!("{}{CAR}", r.cnvg)).await.source.as_deref(),
+        Some("motis-car-dropoff")
+    );
+    assert_eq!(
+        get(&format!("{}{TRANSIT}", r.cnvg)).await.source.as_deref(),
+        Some("motis-bike-access")
+    );
     assert_eq!(
         r.counts.google.load(SeqCst),
         2,
         "one attempt per request, never retried"
     );
-    // A refusal is not cached: the next identical request asks Google again.
-    get(&format!("{}{CAR}", r.cnvg), None).await;
-    assert_eq!(r.counts.google.load(SeqCst), 3);
 }
 
 #[tokio::test]
 async fn without_google_the_degraded_variants_answer() {
     let r = rig(None, None).await;
     assert_eq!(
-        get(&format!("{}{CAR}", r.cnvg), None).await.1.as_deref(),
+        get(&format!("{}{CAR}", r.cnvg)).await.source.as_deref(),
         Some("motis-car-dropoff")
     );
     assert_eq!(
-        get(&format!("{}{TRANSIT}", r.cnvg), None)
-            .await
-            .1
-            .as_deref(),
+        get(&format!("{}{P}", r.cnvg)).await.source.as_deref(),
         Some("motis-bike-access")
     );
     assert_eq!(r.counts.google.load(SeqCst), 0);
@@ -256,61 +378,98 @@ async fn without_google_the_degraded_variants_answer() {
 #[tokio::test]
 async fn no_degraded_variant_for_bike_or_walk_and_nothing_found_stays_motis() {
     let r = rig(Some("empty"), None).await;
-    let bike = "/api/v6/plan?fromPlace=47.0,8.0&toPlace=47.1,8.1&transitModes=&directModes=BIKE";
-    let (_, src, body) = get(&format!("{}{bike}", r.cnvg), None).await;
-    assert_eq!(src.as_deref(), Some("motis"));
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), plan_miss());
+    let a = get(&format!(
+        "{}/api/v6/plan?fromPlace=47.0,8.0&toPlace=47.1,8.1&transitModes=&directModes=BIKE",
+        r.cnvg
+    ))
+    .await;
+    assert_eq!(a.source.as_deref(), Some("motis"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&a.body).unwrap(),
+        plan_with(0, 0)
+    );
 }
 
 #[tokio::test]
-async fn geocode_fallback() {
-    let ok = rig(Some("ok"), None).await;
-    let (_, src, body) = get(&format!("{}/api/v1/geocode?text=nowhere", ok.cnvg), None).await;
-    assert_eq!(src.as_deref(), Some("google"));
+async fn geocode_fallback_only_for_finished_searches() {
+    let r = rig(Some("ok"), None).await;
+    // A keystroke: no `cnvgFinal`, no Google call.
+    let a = get(&format!("{}/api/v1/geocode?text=nowhere", r.cnvg)).await;
     assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap()[0]["id"],
-        "google:p1"
+        (a.source.as_deref(), a.body.as_str()),
+        (Some("motis"), "[]")
     );
-    get(&format!("{}/api/v1/geocode?text=%20NOWHERE", ok.cnvg), None).await;
+    assert_eq!(r.counts.google.load(SeqCst), 0);
+    // A finished search: Google, restricted to CH and LI, precision carried, `cnvgFinal` not sent to MOTIS.
+    let a = get(&format!(
+        "{}/api/v1/geocode?text=nowhere&cnvgFinal=true",
+        r.cnvg
+    ))
+    .await;
+    assert_eq!(a.source.as_deref(), Some("google"));
+    let v: Value = serde_json::from_str(&a.body).unwrap();
     assert_eq!(
-        ok.counts.google.load(SeqCst),
-        1,
-        "normalised text hits the cache"
+        (
+            v[0]["id"].as_str(),
+            v[0]["type"].as_str(),
+            v[0]["precision"].as_str()
+        ),
+        (Some("google:p1"), Some("PLACE"), Some("RANGE_INTERPOLATED"))
     );
+    assert_eq!(a.headers.get("cache-control").unwrap(), "no-store");
+    assert_eq!(r.counts.google.load(SeqCst), 1);
     for key in [Some("quota"), Some("empty"), None] {
         let r = rig(key, None).await;
-        let (_, src, body) = get(&format!("{}/api/v1/geocode?text=nowhere", r.cnvg), None).await;
+        let a = get(&format!(
+            "{}/api/v1/geocode?text=nowhere&cnvgFinal=true",
+            r.cnvg
+        ))
+        .await;
         assert_eq!(
-            (src.as_deref(), body.as_str()),
-            (Some("motis"), "[]"),
+            (a.status, a.source.as_deref(), a.body.as_str()),
+            (200, Some("motis"), "[]"),
             "key {key:?}"
         );
     }
 }
 
 #[tokio::test]
-async fn authentication_is_optional_and_checked_when_configured() {
+async fn authentication_is_checked_when_configured() {
     let off = rig(None, None).await;
     assert_eq!(
-        get(&format!("{}/api/v1/geocode?text=known", off.cnvg), None)
+        get(&format!("{}/api/v1/geocode?text=known", off.cnvg))
             .await
-            .0,
+            .status,
         200
     );
     let on = rig(None, Some("secret-token\n")).await;
     let url = format!("{}/api/v1/geocode?text=known", on.cnvg);
-    assert_eq!(get(&url, None).await.0, 401);
-    assert_eq!(get(&url, Some("wrong")).await.0, 401);
-    assert_eq!(get(&url, Some("secret-token")).await.0, 200);
+    assert_eq!(get(&url).await.status, 401);
+    assert_eq!(get_with(&url, Some("Bearer wrong")).await.status, 401);
+    assert_eq!(
+        get_with(&url, Some("Bearer secret-token")).await.status,
+        200
+    );
+    assert_eq!(
+        get_with(&url, Some("bearer secret-token")).await.status,
+        200
+    );
     assert_eq!(
         on.counts.motis.load(SeqCst),
-        1,
+        2,
         "unauthorised requests never reach MOTIS"
+    );
+    assert_eq!(
+        get(&format!("{}/health", on.cnvg)).await.status,
+        200,
+        "probes need no token"
     );
     let _ = std::fs::remove_dir_all(&on.dir);
 }
 
-#[test]
-fn cache_ttl_is_thirty_days() {
-    assert_eq!(cnvg::app::CACHE_TTL.as_secs(), 30 * 24 * 3600);
+#[tokio::test]
+async fn a_motis_timeout_is_a_504() {
+    let r = rig_with(None, None, 1).await;
+    let a = get(&format!("{}/api/v1/reverse-geocode?place=slow", r.cnvg)).await;
+    assert_eq!(a.status, 504);
 }

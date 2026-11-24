@@ -10,6 +10,6 @@ allow = [
 ]
 confidence-threshold = 0.8
 
-# Unpublished workspace crates have repository-reviewed FSL/LGPL licences.
+# cnvg itself is `publish = false`; its own licence is checked by review, not by the allow list.
 [licenses.private]
 ignore = true

@@ -1,7 +1,21 @@
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! Configuration: environment variables, optionally backed by a `KEY=VALUE` file.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+/// Provisional default for [`Config::timeout_secs`]. Awaiting the owner's approval; MOTIS's own routing
+/// timeout is 90 s, so this is shorter than the engine's.
+pub const PROVISIONAL_TIMEOUT_SECS: u64 = 60;
+
+const KEYS: [&str; 6] = [
+    "CNVG_MOTIS_URL",
+    "CNVG_LISTEN",
+    "CNVG_GOOGLE_KEY_FILE",
+    "CNVG_TOKEN_FILE",
+    "CNVG_AUTH",
+    "CNVG_TIMEOUT_SECS",
+];
 
 /// Everything cnvg needs at runtime. Secrets are file paths, never values.
 #[derive(Clone, Debug)]
@@ -14,6 +28,8 @@ pub struct Config {
     pub google_key_file: Option<PathBuf>,
     /// File holding accepted bearer tokens, one per line. `None` disables authentication.
     pub token_file: Option<PathBuf>,
+    /// Timeout for every call to MOTIS and Google, in seconds. A timeout answers 504.
+    pub timeout_secs: u64,
     /// Google Routes API endpoint (tests point this at a fake).
     pub google_routes_url: String,
     /// Google Geocoding API endpoint (tests point this at a fake).
@@ -21,21 +37,20 @@ pub struct Config {
 }
 
 impl Config {
-    /// A configuration with defaults and the given MOTIS URL.
+    /// A configuration with defaults and the given MOTIS URL (no authentication, no Google).
     pub fn new(motis_url: &str) -> Self {
         Config {
             motis_url: motis_url.trim_end_matches('/').to_string(),
             listen: "127.0.0.1:8081".into(),
             google_key_file: None,
             token_file: None,
+            timeout_secs: PROVISIONAL_TIMEOUT_SECS,
             google_routes_url: "https://routes.googleapis.com/directions/v2:computeRoutes".into(),
             google_geocode_url: "https://maps.googleapis.com/maps/api/geocode/json".into(),
         }
     }
 
     /// Reads the file named by `CNVG_CONFIG` (if set), then lets the environment override it.
-    ///
-    /// Keys: `CNVG_MOTIS_URL` (required), `CNVG_LISTEN`, `CNVG_GOOGLE_KEY_FILE`, `CNVG_TOKEN_FILE`.
     pub fn load() -> Result<Self, String> {
         let mut vars: HashMap<String, String> = HashMap::new();
         if let Ok(path) = std::env::var("CNVG_CONFIG") {
@@ -43,12 +58,7 @@ impl Config {
                 std::fs::read_to_string(&path).map_err(|e| format!("config file {path}: {e}"))?;
             vars.extend(parse_file(&text));
         }
-        for key in [
-            "CNVG_MOTIS_URL",
-            "CNVG_LISTEN",
-            "CNVG_GOOGLE_KEY_FILE",
-            "CNVG_TOKEN_FILE",
-        ] {
+        for key in KEYS {
             if let Ok(v) = std::env::var(key) {
                 vars.insert(key.into(), v);
             }
@@ -56,24 +66,53 @@ impl Config {
         Self::from_vars(&vars)
     }
 
-    /// Builds the configuration from already collected variables.
+    /// Builds the configuration from collected variables. Fails closed:
+    ///
+    /// - a variable that is set but empty is an error (an unrendered template must not switch a feature off);
+    /// - authentication needs `CNVG_TOKEN_FILE`, or the explicit opt-out `CNVG_AUTH=off`;
+    /// - Google needs authentication, so nobody can spend its quota anonymously.
     pub fn from_vars(vars: &HashMap<String, String>) -> Result<Self, String> {
+        for k in KEYS {
+            if vars.get(k).is_some_and(|v| v.trim().is_empty()) {
+                return Err(format!("{k} is set but empty"));
+            }
+        }
         let motis = vars
             .get("CNVG_MOTIS_URL")
-            .filter(|v| !v.is_empty())
             .ok_or("CNVG_MOTIS_URL is required")?;
         let mut cfg = Config::new(motis);
-        if let Some(v) = vars.get("CNVG_LISTEN").filter(|v| !v.is_empty()) {
+        if let Some(v) = vars.get("CNVG_LISTEN") {
             cfg.listen = v.clone();
         }
-        cfg.google_key_file = vars
-            .get("CNVG_GOOGLE_KEY_FILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        cfg.token_file = vars
-            .get("CNVG_TOKEN_FILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+        cfg.google_key_file = vars.get("CNVG_GOOGLE_KEY_FILE").map(PathBuf::from);
+        cfg.token_file = vars.get("CNVG_TOKEN_FILE").map(PathBuf::from);
+        if let Some(v) = vars.get("CNVG_TIMEOUT_SECS") {
+            cfg.timeout_secs = v
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or("CNVG_TIMEOUT_SECS must be a positive integer")?;
+        }
+        let auth_off = match vars.get("CNVG_AUTH").map(|v| v.trim()) {
+            None => false,
+            Some("off") => true,
+            Some(other) => return Err(format!("CNVG_AUTH must be `off` or unset, not `{other}`")),
+        };
+        match (&cfg.token_file, auth_off) {
+            (Some(_), true) => {
+                return Err("CNVG_TOKEN_FILE and CNVG_AUTH=off contradict each other".into());
+            }
+            (None, false) => {
+                return Err(
+                    "set CNVG_TOKEN_FILE, or CNVG_AUTH=off to run without authentication".into(),
+                );
+            }
+            _ => {}
+        }
+        if cfg.google_key_file.is_some() && cfg.token_file.is_none() {
+            return Err("CNVG_GOOGLE_KEY_FILE needs CNVG_TOKEN_FILE: Google calls cost money and must not be anonymous".into());
+        }
         Ok(cfg)
     }
 }
@@ -98,19 +137,66 @@ pub fn parse_file(text: &str) -> HashMap<String, String> {
 mod tests {
     use super::*;
 
+    fn vars(s: &str) -> Result<Config, String> {
+        Config::from_vars(&parse_file(s))
+    }
+
     #[test]
     fn file_parsing_and_defaults() {
-        let vars =
-            parse_file("# c\nCNVG_MOTIS_URL=\"http://m:8080/\"\n\nCNVG_TOKEN_FILE = /run/t\n");
-        let cfg = Config::from_vars(&vars).unwrap();
+        let cfg =
+            vars("# c\nCNVG_MOTIS_URL=\"http://m:8080/\"\n\nCNVG_TOKEN_FILE = /run/t\n").unwrap();
         assert_eq!(cfg.motis_url, "http://m:8080");
         assert_eq!(cfg.listen, "127.0.0.1:8081");
+        assert_eq!(cfg.timeout_secs, PROVISIONAL_TIMEOUT_SECS);
         assert!(cfg.google_key_file.is_none());
         assert_eq!(cfg.token_file.unwrap().to_str(), Some("/run/t"));
     }
 
     #[test]
     fn motis_url_is_required() {
-        assert!(Config::from_vars(&HashMap::new()).is_err());
+        assert!(vars("CNVG_AUTH=off").is_err());
+    }
+
+    #[test]
+    fn empty_values_fail_closed() {
+        assert!(vars("CNVG_MOTIS_URL=http://m\nCNVG_TOKEN_FILE=\n").is_err());
+        assert!(vars("CNVG_MOTIS_URL=http://m\nCNVG_TOKEN_FILE=\nCNVG_AUTH=off\n").is_err());
+        assert!(vars("CNVG_MOTIS_URL=http://m\nCNVG_AUTH=off\nCNVG_GOOGLE_KEY_FILE=\n").is_err());
+    }
+
+    #[test]
+    fn auth_is_explicit() {
+        assert!(
+            vars("CNVG_MOTIS_URL=http://m\n").is_err(),
+            "neither a token file nor the opt-out"
+        );
+        assert!(
+            vars("CNVG_MOTIS_URL=http://m\nCNVG_AUTH=off\n")
+                .unwrap()
+                .token_file
+                .is_none()
+        );
+        assert!(vars("CNVG_MOTIS_URL=http://m\nCNVG_AUTH=on\n").is_err());
+        assert!(vars("CNVG_MOTIS_URL=http://m\nCNVG_AUTH=off\nCNVG_TOKEN_FILE=/t\n").is_err());
+    }
+
+    #[test]
+    fn google_needs_a_token_file() {
+        assert!(vars("CNVG_MOTIS_URL=http://m\nCNVG_AUTH=off\nCNVG_GOOGLE_KEY_FILE=/k\n").is_err());
+        assert!(
+            vars("CNVG_MOTIS_URL=http://m\nCNVG_TOKEN_FILE=/t\nCNVG_GOOGLE_KEY_FILE=/k\n").is_ok()
+        );
+    }
+
+    #[test]
+    fn timeout_is_validated() {
+        assert_eq!(
+            vars("CNVG_MOTIS_URL=http://m\nCNVG_AUTH=off\nCNVG_TIMEOUT_SECS=90\n")
+                .unwrap()
+                .timeout_secs,
+            90
+        );
+        assert!(vars("CNVG_MOTIS_URL=http://m\nCNVG_AUTH=off\nCNVG_TIMEOUT_SECS=0\n").is_err());
+        assert!(vars("CNVG_MOTIS_URL=http://m\nCNVG_AUTH=off\nCNVG_TIMEOUT_SECS=x\n").is_err());
     }
 }

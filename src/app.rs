@@ -1,31 +1,39 @@
-//! The HTTP service: routing, authentication, pass-through, fallback and cache.
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+//! The HTTP service: routing, authentication, pass-through and fallback. Nothing from Google is kept.
 
 use crate::config::Config;
 use crate::google::{self, Outcome};
 use crate::query::{PlanKind, Query};
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::Response;
-use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-/// Google's terms allow caching for at most 30 days; this is the only expiry.
-pub const CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use std::sync::Arc;
+use std::time::Duration;
 
 const PLAN: &str = "/api/v6/plan";
 const GEOCODE: &str = "/api/v1/geocode";
 const REVERSE: &str = "/api/v1/reverse-geocode";
 const ONE_TO_MANY: &str = "/api/v1/one-to-many";
+const HEALTH: &str = "/health";
+const ATTRIBUTION: &str = "/attribution";
+
+/// The notices apps must show next to what cnvg returns. Static, public, never touches MOTIS or Google.
+pub const ATTRIBUTION_JSON: &str = r#"{"notices":[
+{"id":"osm","applies":"always","text":"© OpenStreetMap contributors","licence":"ODbL 1.0","url":"https://www.openstreetmap.org/copyright"},
+{"id":"swisstopo","applies":"always","text":"© swisstopo","url":"https://www.swisstopo.admin.ch"},
+{"id":"opentransportdata","applies":"always","text":"opentransportdata.swiss","url":"https://opentransportdata.swiss"},
+{"id":"google","applies":"when the answer carries the header cnvg-source: google","text":"Google","url":"https://developers.google.com/maps/documentation/routes/policies","note":"Show Google's attribution and logo as its policies require; transit legs carry agencyName and agencyUrl, which must be shown too. Google content must not be shown on a non-Google map and must not be stored."}
+]}"#;
 
 /// Where an answer came from, sent as the `cnvg-source` header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     /// MOTIS, unchanged.
     Motis,
-    /// Google fallback (live or cached).
+    /// Google fallback.
     Google,
     /// MOTIS with `CAR` replaced by `CAR_DROPOFF`.
     MotisCarDropoff,
@@ -44,32 +52,43 @@ impl Source {
     }
 }
 
-type Cache = Mutex<HashMap<String, (Instant, Arc<Vec<u8>>)>>;
-
 struct State {
     cfg: Config,
     http: reqwest::Client,
-    cache: Cache,
 }
 
-/// A MOTIS answer: status, content type and the untouched body.
+/// A MOTIS (or Google) answer: status, a few headers and the untouched body.
 struct Upstream {
     status: StatusCode,
-    content_type: Option<HeaderValue>,
+    headers: Vec<(HeaderName, HeaderValue)>,
     body: Vec<u8>,
 }
+
+/// Why a call to MOTIS failed.
+enum Failure {
+    Timeout,
+    Other,
+}
+
+/// MOTIS response headers that are passed on (content type, caching, CORS).
+const PASSED_HEADERS: [&str; 8] = [
+    "content-type",
+    "cache-control",
+    "etag",
+    "last-modified",
+    "expires",
+    "vary",
+    "content-language",
+    "access-control-allow-origin",
+];
 
 /// Builds the router. Everything that is not one of our endpoints is a 404.
 pub fn router(cfg: Config) -> Router {
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(cfg.timeout_secs))
         .build()
         .expect("http client");
-    let state = Arc::new(State {
-        cfg,
-        http,
-        cache: Mutex::new(HashMap::new()),
-    });
+    let state = Arc::new(State { cfg, http });
     Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
         let state = state.clone();
         async move { handle(&state, method, uri, headers).await }
@@ -78,26 +97,49 @@ pub fn router(cfg: Config) -> Router {
 
 async fn handle(st: &State, method: Method, uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path();
-    if ![PLAN, GEOCODE, REVERSE, ONE_TO_MANY].contains(&path) {
+    if ![PLAN, GEOCODE, REVERSE, ONE_TO_MANY, HEALTH, ATTRIBUTION].contains(&path) {
         return plain(StatusCode::NOT_FOUND, "not found\n");
     }
     if method != Method::GET {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
     }
-    if !authorised(&st.cfg, &headers) {
+    // Probes and the notice list are open: no MOTIS, no Google, nothing secret.
+    if path == HEALTH {
+        return plain(StatusCode::OK, "ok\n");
+    }
+    if path == ATTRIBUTION {
+        let mut r = Response::new(Body::from(ATTRIBUTION_JSON));
+        r.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        return r;
+    }
+    if !authorised(&st.cfg, &headers).await {
         let mut r = plain(StatusCode::UNAUTHORIZED, "unauthorized\n");
         r.headers_mut()
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         return r;
     }
-    let q = Query::parse(uri.query());
-    let first = match fetch(st, path, uri.query()).await {
+    let mut q = Query::parse(uri.query());
+    // `cnvgFinal=true` marks a finished search (not a keystroke); it is ours and is not sent to MOTIS.
+    let final_search = q.get("cnvgFinal") == Some("true");
+    let forwarded = if q.get("cnvgFinal").is_some() {
+        q.without("cnvgFinal");
+        Some(q.encode())
+    } else {
+        uri.query().map(str::to_string)
+    };
+    let first = match fetch(st, path, forwarded.as_deref()).await {
         Ok(u) => u,
-        Err(()) => return plain(StatusCode::BAD_GATEWAY, "motis unreachable\n"),
+        Err(Failure::Timeout) => return plain(StatusCode::GATEWAY_TIMEOUT, "motis timed out\n"),
+        Err(Failure::Other) => return plain(StatusCode::BAD_GATEWAY, "motis unreachable\n"),
     };
     let (up, source) = match path {
         PLAN if first.status == StatusCode::OK => plan_fallback(st, &q, first).await,
-        GEOCODE if first.status == StatusCode::OK => geocode_fallback(st, &q, first).await,
+        GEOCODE if first.status == StatusCode::OK && final_search => {
+            geocode_fallback(st, &q, first).await
+        }
         _ => (first, Source::Motis),
     };
     eprintln!("cnvg: {path} {} {}", up.status.as_u16(), source.as_str());
@@ -117,36 +159,50 @@ fn plain(status: StatusCode, msg: &'static str) -> Response {
 fn respond(up: Upstream, source: Source) -> Response {
     let mut r = Response::new(Body::from(up.body));
     *r.status_mut() = up.status;
-    if let Some(ct) = up.content_type {
-        r.headers_mut().insert(header::CONTENT_TYPE, ct);
+    for (k, v) in up.headers {
+        r.headers_mut().insert(k, v);
     }
     r.headers_mut()
         .insert("cnvg-source", HeaderValue::from_static(source.as_str()));
     r
 }
 
-async fn fetch(st: &State, path: &str, query: Option<&str>) -> Result<Upstream, ()> {
+async fn fetch(st: &State, path: &str, query: Option<&str>) -> Result<Upstream, Failure> {
     let mut url = format!("{}{}", st.cfg.motis_url, path);
     if let Some(q) = query {
         url.push('?');
         url.push_str(q);
     }
-    let resp = st.http.get(url).send().await.map_err(|_| ())?;
-    let status = StatusCode::from_u16(resp.status().as_u16()).map_err(|_| ())?;
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok());
-    let body = resp.bytes().await.map_err(|_| ())?.to_vec();
+    let fail = |e: reqwest::Error| {
+        if e.is_timeout() {
+            Failure::Timeout
+        } else {
+            Failure::Other
+        }
+    };
+    let resp = st.http.get(url).send().await.map_err(fail)?;
+    let status = StatusCode::from_u16(resp.status().as_u16()).map_err(|_| Failure::Other)?;
+    let headers = PASSED_HEADERS
+        .iter()
+        .filter_map(|n| {
+            let v = resp.headers().get(*n)?;
+            Some((
+                HeaderName::from_static(n),
+                HeaderValue::from_bytes(v.as_bytes()).ok()?,
+            ))
+        })
+        .collect();
+    let body = resp.bytes().await.map_err(fail)?.to_vec();
     Ok(Upstream {
         status,
-        content_type,
+        headers,
         body,
     })
 }
 
-fn read_secret(path: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(path)
+async fn read_secret(path: &std::path::Path) -> Option<String> {
+    tokio::fs::read_to_string(path)
+        .await
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -156,110 +212,104 @@ fn eq_const_time(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Bearer check against the token file (one token per line, `#` comments). Off when no file is configured.
-/// The file is re-read per request, so rotating it needs no restart. An unreadable file denies everyone.
-fn authorised(cfg: &Config, headers: &HeaderMap) -> bool {
+/// Bearer check against the token file (one token per line, `#` comments). Off when no file is configured
+/// (the configuration only allows that with an explicit `CNVG_AUTH=off`). The file is re-read per request, so
+/// rotating it needs no restart. An unreadable file denies everyone.
+async fn authorised(cfg: &Config, headers: &HeaderMap) -> bool {
     let Some(path) = &cfg.token_file else {
         return true;
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = tokio::fs::read_to_string(path).await else {
         return false;
     };
-    let Some(given) = headers
+    let given = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
-        return false;
-    };
-    let given = given.trim().as_bytes();
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, t)| t.trim());
+    let Some(given) = given else { return false };
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .fold(false, |ok, tok| eq_const_time(tok.as_bytes(), given) | ok)
+        .fold(false, |ok, tok| {
+            eq_const_time(tok.as_bytes(), given.as_bytes()) | ok
+        })
 }
 
-/// True when a plan answer is a miss for this kind of request.
+#[derive(Deserialize)]
+struct PlanProbe {
+    direct: Option<Vec<IgnoredAny>>,
+    itineraries: Option<Vec<IgnoredAny>>,
+}
+
+/// True when a plan answer is a miss for this kind of request: street-only requests look at `direct` only; a
+/// transit request is a miss when it has neither `itineraries` nor `direct`. Only the two array lengths are
+/// read, nothing is built from the body.
 pub fn plan_missed(body: &[u8], kind: PlanKind) -> bool {
-    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+    let Ok(p) = serde_json::from_slice::<PlanProbe>(body) else {
         return false;
     };
-    let key = if kind == PlanKind::Transit {
-        "itineraries"
-    } else {
-        "direct"
+    let (Some(direct), Some(itineraries)) = (p.direct, p.itineraries) else {
+        return false;
     };
-    v.get(key)
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty)
+    match kind {
+        PlanKind::Direct => direct.is_empty(),
+        PlanKind::Transit => direct.is_empty() && itineraries.is_empty(),
+    }
 }
 
 /// True when a geocode answer has no hit.
 pub fn geocode_missed(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.as_array().map(Vec::is_empty))
-        .unwrap_or(false)
+    serde_json::from_slice::<Vec<IgnoredAny>>(body).is_ok_and(|v| v.is_empty())
 }
 
-fn cache_get(st: &State, key: &str) -> Option<Arc<Vec<u8>>> {
-    let mut c = st.cache.lock().ok()?;
-    match c.get(key) {
-        Some((at, body)) if at.elapsed() < CACHE_TTL => Some(body.clone()),
-        Some(_) => {
-            c.remove(key);
-            None
-        }
-        None => None,
-    }
-}
-
-fn cache_put(st: &State, key: String, body: &[u8]) {
-    if let Ok(mut c) = st.cache.lock() {
-        // Dropping expired entries on write keeps memory honest without a cap or a timer.
-        if c.len() % 256 == 255 {
-            c.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-        }
-        c.insert(key, (Instant::now(), Arc::new(body.to_vec())));
-    }
-}
-
-fn json_upstream(body: Vec<u8>) -> Upstream {
+fn google_upstream(body: Vec<u8>) -> Upstream {
+    // `no-store`: downstream caches must not keep Google content either.
     Upstream {
         status: StatusCode::OK,
-        content_type: Some(HeaderValue::from_static("application/json")),
+        headers: vec![
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
         body,
     }
 }
 
-/// Google first (if configured), cached by the normalised request.
-async fn google_answer(
-    st: &State,
-    key: String,
-    call: impl std::future::Future<Output = Outcome>,
-) -> Option<Arc<Vec<u8>>> {
-    if let Some(hit) = cache_get(st, &key) {
-        return Some(hit);
-    }
+/// Runs one Google call. The outcome class is logged (never a payload); nothing is stored.
+async fn google_call(call: impl std::future::Future<Output = Outcome>) -> Option<Upstream> {
     match call.await {
-        Outcome::Found(body) => {
-            cache_put(st, key, &body);
-            Some(Arc::new(body))
+        Outcome::Found(body) => Some(google_upstream(body)),
+        Outcome::Nothing => {
+            eprintln!("cnvg: google found nothing");
+            None
         }
-        Outcome::Nothing | Outcome::Unavailable => None,
+        Outcome::Unavailable(why) => {
+            eprintln!("cnvg: google unavailable: {why}");
+            None
+        }
     }
 }
 
 /// MOTIS's degraded variant of a plan request, if there is one.
 ///
-/// Direct `CAR` becomes `CAR_DROPOFF`. A transit request gets bike access and egress; the bike alone does not
-/// reach every stop within the default 15 minute access time, so the access and egress time is raised to 60
-/// minutes (the value the failing bench pairs were verified with; MOTIS caps it server-side), unless the request
-/// sets its own.
+/// Direct `CAR` becomes `CAR_DROPOFF`. A transit request gets bike access and egress, with the access and
+/// egress time raised to 60 minutes unless the request sets it (the bike alone does not reach every stop within
+/// the default 15 minutes; the value the failing bench pairs were verified with, and MOTIS caps it server-side).
+/// A request that sets its own access modes or a pedestrian profile (a wheelchair, say) gets no variant.
 pub fn degraded_plan(q: &Query) -> Option<(Query, Source)> {
     let mut alt = q.clone();
     match q.plan_kind() {
         PlanKind::Transit => {
+            if ["preTransitModes", "postTransitModes", "pedestrianProfile"]
+                .iter()
+                .any(|k| q.get(k).is_some())
+            {
+                return None;
+            }
             alt.set("preTransitModes", "BIKE");
             alt.set("postTransitModes", "BIKE");
             for k in ["maxPreTransitTime", "maxPostTransitTime"] {
@@ -289,20 +339,17 @@ async fn plan_fallback(st: &State, q: &Query, first: Upstream) -> (Upstream, Sou
     if !plan_missed(&first.body, kind) {
         return (first, Source::Motis);
     }
-    if let Some(keyfile) = &st.cfg.google_key_file {
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        if let Some(req) = google::plan_request(q, now) {
-            let key = q.cache_key(PLAN);
-            // A cache hit needs no key; a live call needs the key file to be readable.
-            let live = async {
-                match read_secret(keyfile) {
-                    Some(k) => google::plan(&st.http, &st.cfg, &k, &req).await,
-                    None => Outcome::Unavailable,
-                }
-            };
-            if let Some(body) = google_answer(st, key, live).await {
-                return (json_upstream(body.to_vec()), Source::Google);
+    if let Some(keyfile) = &st.cfg.google_key_file
+        && let Some(req) = google::plan_request(q, time::OffsetDateTime::now_utc().unix_timestamp())
+    {
+        let live = async {
+            match read_secret(keyfile).await {
+                Some(k) => google::plan(&st.http, &st.cfg, &k, &req).await,
+                None => Outcome::Unavailable("key file unreadable"),
             }
+        };
+        if let Some(up) = google_call(live).await {
+            return (up, Source::Google);
         }
     }
     let Some((alt, source)) = degraded_plan(q) else {
@@ -320,13 +367,13 @@ async fn geocode_fallback(st: &State, q: &Query, first: Upstream) -> (Upstream, 
     }
     if let Some(keyfile) = &st.cfg.google_key_file {
         let live = async {
-            match read_secret(keyfile) {
+            match read_secret(keyfile).await {
                 Some(k) => google::geocode(&st.http, &st.cfg, &k, q).await,
-                None => Outcome::Unavailable,
+                None => Outcome::Unavailable("key file unreadable"),
             }
         };
-        if let Some(body) = google_answer(st, q.cache_key(GEOCODE), live).await {
-            return (json_upstream(body.to_vec()), Source::Google);
+        if let Some(up) = google_call(live).await {
+            return (up, Source::Google);
         }
     }
     (first, Source::Motis)
@@ -338,29 +385,38 @@ mod tests {
 
     #[test]
     fn miss_detection() {
-        assert!(plan_missed(
-            br#"{"itineraries":[],"direct":[{"x":1}]}"#,
+        let miss = |b: &str, k| plan_missed(b.as_bytes(), k);
+        assert!(miss(r#"{"itineraries":[],"direct":[]}"#, PlanKind::Transit));
+        assert!(!miss(
+            r#"{"itineraries":[{"x":1}],"direct":[]}"#,
             PlanKind::Transit
         ));
-        assert!(!plan_missed(
-            br#"{"itineraries":[{"x":1}],"direct":[]}"#,
-            PlanKind::Transit
-        ));
-        assert!(plan_missed(
-            br#"{"itineraries":[{"x":1}],"direct":[]}"#,
+        assert!(
+            !miss(
+                r#"{"itineraries":[],"direct":[{"x":1}]}"#,
+                PlanKind::Transit
+            ),
+            "a street answer is an answer"
+        );
+        assert!(
+            miss(r#"{"itineraries":[{"x":1}],"direct":[]}"#, PlanKind::Direct),
+            "street-only never looks at itineraries"
+        );
+        assert!(!miss(
+            r#"{"itineraries":[],"direct":[{"x":1}]}"#,
             PlanKind::Direct
         ));
-        assert!(!plan_missed(b"not json", PlanKind::Direct));
+        assert!(!miss("not json", PlanKind::Direct));
+        assert!(!miss("{}", PlanKind::Direct));
         assert!(geocode_missed(b"[]"));
         assert!(!geocode_missed(br#"[{"id":"x"}]"#));
+        assert!(!geocode_missed(b"nope"));
     }
 
     #[test]
     fn degraded_variants() {
-        let (alt, src) = degraded_plan(&Query::parse(Some(
-            "fromPlace=1,1&toPlace=2,2&transitModes=&directModes=CAR,BIKE",
-        )))
-        .unwrap();
+        let p = |s: &str| degraded_plan(&Query::parse(Some(s)));
+        let (alt, src) = p("fromPlace=1,1&toPlace=2,2&transitModes=&directModes=CAR,BIKE").unwrap();
         assert_eq!(
             (src, alt.list("directModes").unwrap()),
             (
@@ -368,14 +424,9 @@ mod tests {
                 vec!["CAR_DROPOFF".to_string(), "BIKE".to_string()]
             )
         );
-        assert!(degraded_plan(&Query::parse(Some("transitModes=&directModes=BIKE"))).is_none());
-        assert!(
-            degraded_plan(&Query::parse(Some("transitModes=&directModes=CAR_DROPOFF"))).is_none()
-        );
-        let (alt, src) = degraded_plan(&Query::parse(Some(
-            "fromPlace=1,1&toPlace=2,2&preTransitModes=WALK",
-        )))
-        .unwrap();
+        assert!(p("transitModes=&directModes=BIKE").is_none());
+        assert!(p("transitModes=&directModes=CAR_DROPOFF").is_none());
+        let (alt, src) = p("fromPlace=1,1&toPlace=2,2").unwrap();
         assert_eq!(src, Source::MotisBikeAccess);
         assert_eq!(
             (
@@ -385,12 +436,40 @@ mod tests {
             ),
             (Some("BIKE"), Some("BIKE"), Some("3600"))
         );
-        let (alt, _) = degraded_plan(&Query::parse(Some("maxPostTransitTime=900"))).unwrap();
-        assert_eq!(alt.get("maxPostTransitTime"), Some("900"));
+        assert_eq!(
+            p("maxPostTransitTime=900")
+                .unwrap()
+                .0
+                .get("maxPostTransitTime"),
+            Some("900")
+        );
+        for own in [
+            "preTransitModes=WALK",
+            "preTransitModes=CAR_PARKING",
+            "postTransitModes=WALK",
+            "pedestrianProfile=WHEELCHAIR",
+        ] {
+            assert!(
+                p(&format!("fromPlace=1,1&toPlace=2,2&{own}")).is_none(),
+                "{own}: the caller's own access setting is kept"
+            );
+        }
     }
 
     #[test]
-    fn token_check() {
+    fn attribution_is_valid_json_with_the_required_notices() {
+        let v: serde_json::Value = serde_json::from_str(ATTRIBUTION_JSON).unwrap();
+        let ids: Vec<&str> = v["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["osm", "swisstopo", "opentransportdata", "google"]);
+    }
+
+    #[tokio::test]
+    async fn token_check() {
         let dir = std::env::temp_dir().join(format!("cnvg-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("tokens");
@@ -401,15 +480,22 @@ mod tests {
             h.insert(header::AUTHORIZATION, HeaderValue::from_str(v).unwrap());
             h
         };
-        assert!(authorised(&cfg, &HeaderMap::new()), "off without a file");
+        assert!(
+            authorised(&cfg, &HeaderMap::new()).await,
+            "off without a file"
+        );
         cfg.token_file = Some(f.clone());
-        assert!(authorised(&cfg, &hdr("Bearer beta")));
-        assert!(!authorised(&cfg, &hdr("Bearer gamma")));
-        assert!(!authorised(&cfg, &hdr("Basic beta")));
-        assert!(!authorised(&cfg, &HeaderMap::new()));
+        assert!(authorised(&cfg, &hdr("Bearer beta")).await);
+        assert!(
+            authorised(&cfg, &hdr("bearer beta")).await,
+            "the scheme is case-insensitive"
+        );
+        assert!(!authorised(&cfg, &hdr("Bearer gamma")).await);
+        assert!(!authorised(&cfg, &hdr("Basic beta")).await);
+        assert!(!authorised(&cfg, &HeaderMap::new()).await);
         cfg.token_file = Some(dir.join("missing"));
         assert!(
-            !authorised(&cfg, &hdr("Bearer alpha")),
+            !authorised(&cfg, &hdr("Bearer alpha")).await,
             "unreadable file denies"
         );
         std::fs::remove_dir_all(dir).ok();

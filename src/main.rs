@@ -1,4 +1,6 @@
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The cnvg binary: reads the configuration and serves.
+
 use cnvg::{app, config::Config};
 
 #[tokio::main]
@@ -18,7 +20,7 @@ async fn main() {
         }
     };
     eprintln!(
-        "cnvg: listening on {}, motis {}, google {}, auth {}",
+        "cnvg: listening on {}, motis {}, google {}, auth {}, timeout {} s",
         cfg.listen,
         cfg.motis_url,
         if cfg.google_key_file.is_some() {
@@ -30,10 +32,22 @@ async fn main() {
             "on"
         } else {
             "off"
-        }
+        },
+        cfg.timeout_secs
     );
-    if let Err(e) = axum::serve(listener, app::router(cfg)).await {
+    let served = axum::serve(listener, app::router(cfg)).with_graceful_shutdown(shutdown());
+    if let Err(e) = served.await {
         eprintln!("cnvg: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Resolves on SIGTERM or Ctrl-C so in-flight requests finish before the process exits.
+async fn shutdown() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
 }

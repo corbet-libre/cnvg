@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! Pass-through equality and the degraded fallbacks against a real MOTIS.
 //!
 //! Skipped unless `CNVG_LIVE_MOTIS` names a MOTIS base URL (see README, "Testing against MOTIS").
@@ -237,7 +238,10 @@ async fn live() {
     );
 
     // 4. A geocode with no hit stays MOTIS's empty answer when Google refuses (and there is no degraded variant).
-    let g = get(format!("{cnvg}/api/v1/geocode?text=zzzzqqq%20xxyy%20wwvv")).await;
+    let g = get(format!(
+        "{cnvg}/api/v1/geocode?text=zzzzqqq%20xxyy%20wwvv&cnvgFinal=true"
+    ))
+    .await;
     assert_eq!(
         (g.status, g.source.as_deref(), g.body.as_slice()),
         (200, Some("motis"), b"[]".as_slice())

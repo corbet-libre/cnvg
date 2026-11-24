@@ -125,6 +125,8 @@ Without that path nothing is cached. Only `200` answers are stored, and a plan r
   during a rolling restart where the old instance is still up) stops cnvg at startup with an error and exit status
   2; remove or repair the file, or stop the other instance. A cache path without a serving file caches Google
   answers only.
+- **Compression:** cached bodies are stored zstd-compressed (level 3) and decompressed byte-for-byte on a hit. Entries of the
+  earlier uncompressed format are dropped when the store is opened (its table is deleted).
 - redb keeps its own page cache in memory; its default is its own bound, and cnvg sets nothing.
 
 ## Attribution (`/attribution`)

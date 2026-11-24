@@ -9,7 +9,11 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::Path;
 use std::sync::Arc;
 
-const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("answers");
+/// Bodies are stored zstd-compressed (level 3) in this table. The table of the uncompressed format is
+/// `answers`; it is deleted when the store is opened, so old entries are simply dropped.
+const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("answers-zstd");
+const OLD_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("answers");
+const ZSTD_LEVEL: i32 = 3;
 
 /// A stored answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,11 +33,12 @@ impl Entry {
             .iter()
             .map(|(k, v)| format!("{k}: {v}\n"))
             .collect();
-        let mut out = Vec::with_capacity(12 + hdr.len() + self.body.len());
+        let body = zstd::encode_all(self.body.as_slice(), ZSTD_LEVEL).unwrap_or_default();
+        let mut out = Vec::with_capacity(12 + hdr.len() + body.len());
         out.extend(self.expiry.to_be_bytes());
         out.extend((hdr.len() as u32).to_be_bytes());
         out.extend(hdr.as_bytes());
-        out.extend(&self.body);
+        out.extend(body);
         out
     }
 
@@ -49,13 +54,18 @@ impl Entry {
         Some(Entry {
             expiry,
             headers,
-            body: b.get(12 + n..)?.to_vec(),
+            body: zstd::decode_all(b.get(12 + n..)?).ok()?,
         })
     }
 
     fn dead(&self, now: u64) -> bool {
         self.expiry != 0 && self.expiry <= now
     }
+}
+
+/// The expiry of a stored value, without decompressing its body.
+fn stored_expiry(b: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(b.get(..8)?.try_into().ok()?))
 }
 
 /// Handle to the store.
@@ -76,6 +86,8 @@ impl Cache {
     pub fn open(path: &Path) -> Result<Cache, String> {
         let db = Database::create(path).map_err(|e| format!("cache {}: {e}", path.display()))?;
         let w = db.begin_write().map_err(|e| e.to_string())?;
+        // Entries of the old, uncompressed format are dropped.
+        let _ = w.delete_table(OLD_TABLE);
         w.open_table(TABLE).map_err(|e| e.to_string())?;
         w.commit().map_err(|e| e.to_string())?;
         Ok(Cache { db: Arc::new(db) })
@@ -151,7 +163,7 @@ impl Cache {
                         .as_ref()
                         .is_some_and(|l| k.starts_with(b"m|") && !k.starts_with(l.as_bytes()));
                     let dead_google =
-                        k.starts_with(b"g|") && Entry::decode(v).is_none_or(|e| e.dead(t0));
+                        k.starts_with(b"g|") && stored_expiry(v).is_none_or(|x| x != 0 && x <= t0);
                     if stale_motis || dead_google {
                         doomed.push(k.to_vec());
                     }
@@ -184,6 +196,66 @@ mod tests {
             headers: vec![("content-type".into(), "application/json".into())],
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn bodies_are_stored_compressed_and_come_back_byte_identical() {
+        let body = "{\"direct\":[{\"legs\":[{\"mode\":\"CAR\",\"legGeometry\":{\"points\":\"abcdefgh\"}}]}]}".repeat(500).into_bytes();
+        let e = Entry {
+            expiry: 7,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: body.clone(),
+        };
+        let stored = e.encode();
+        assert!(
+            stored.len() * 10 < body.len(),
+            "repetitive JSON shrinks a lot: {} of {}",
+            stored.len(),
+            body.len()
+        );
+        assert_eq!(Entry::decode(&stored).unwrap().body, body);
+        let odd: Vec<u8> = (0..=255u8).collect();
+        let e2 = Entry {
+            expiry: 0,
+            headers: vec![],
+            body: odd.clone(),
+        };
+        assert_eq!(
+            Entry::decode(&e2.encode()).unwrap().body,
+            odd,
+            "any bytes, not only JSON"
+        );
+        assert_eq!(
+            Entry::decode(
+                &Entry {
+                    expiry: 0,
+                    headers: vec![],
+                    body: vec![]
+                }
+                .encode()
+            )
+            .unwrap()
+            .body,
+            b""
+        );
+    }
+
+    #[tokio::test]
+    async fn entries_of_the_old_uncompressed_format_are_dropped_at_open() {
+        let p = tmp("old");
+        {
+            let db = Database::create(&p).unwrap();
+            let w = db.begin_write().unwrap();
+            w.open_table(OLD_TABLE)
+                .unwrap()
+                .insert(b"m|v1|x".as_slice(), b"anything".as_slice())
+                .unwrap();
+            w.commit().unwrap();
+        }
+        let c = Cache::open(&p).unwrap();
+        assert!(c.get("m|v1|x".into()).await.is_none());
+        let r = c.db.begin_read().unwrap();
+        assert!(r.open_table(OLD_TABLE).is_err(), "the old table is gone");
     }
 
     #[test]

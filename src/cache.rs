@@ -226,8 +226,9 @@ mod tests {
         assert!(c.get("g|alive".into()).await.is_some());
         assert_eq!(
             c.prune(None),
-            1,
-            "without a version no MOTIS entry survives"
+            0,
+            "without a version MOTIS entries are left alone"
         );
+        assert!(c.get("m|v2|x".into()).await.is_some());
     }
 }

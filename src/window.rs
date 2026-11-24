@@ -219,17 +219,18 @@ mod tests {
     }
 
     #[test]
-    fn no_window_day_within_reach_means_no_shift() {
+    fn a_one_day_window_is_reached_by_whole_weeks_only() {
         let w = Window::from_manifest(br#"{"timetable_window":{"first_day":"2026-11-23","last_day":"2026-11-23","gap_days":[]}}"#).unwrap();
         assert_eq!(
-            w.shift_into(ts("2026-11-24T08:00:00+01:00")).map(|x| x.1),
+            w.shift_into(ts("2026-11-30T08:00:00+01:00")).map(|x| x.1),
             Some(-1)
         );
-        // a one-day window only matches that weekday: a Tuesday request can reach it by whole weeks
         assert_eq!(
-            w.shift_into(ts("2026-11-17T08:00:00+01:00")).map(|x| x.1),
+            w.shift_into(ts("2026-11-16T08:00:00+01:00")).map(|x| x.1),
             Some(1)
         );
+        // A Tuesday never lands on the Monday: no shift is offered.
+        assert_eq!(w.shift_into(ts("2026-11-24T08:00:00+01:00")), None);
     }
 
     #[test]

@@ -272,8 +272,12 @@ mod tests {
             (7 * 86_400, true, true)
         );
         assert!(
-            vars(&format!("{base}CNVG_MANIFEST_PATH=/m.json\n")).is_err(),
-            "a manifest needs a cache"
+            vars(&format!("{base}CNVG_SERVING_PATH=/s.json\n")).is_err(),
+            "a serving file needs a cache"
+        );
+        assert!(
+            vars(&format!("{base}CNVG_MANIFEST_PATH=/m.json\n")).is_ok(),
+            "the window does not need a cache"
         );
         assert!(vars(&format!("{base}CNVG_CACHE_PATH=\n")).is_err());
         assert!(vars(&format!("{base}CNVG_GOOGLE_CACHE_TTL=0\n")).is_err());

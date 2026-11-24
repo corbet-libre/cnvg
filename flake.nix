@@ -15,6 +15,9 @@
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
           src = builtins.path { path = ./.; name = "cnvg-source"; };
           cargoLock.lockFile = ./Cargo.lock;
+          # zstd-sys links the system libzstd under nixpkgs.
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ pkgs.zstd ];
           # The live MOTIS test skips itself without CNVG_LIVE_MOTIS; the rest needs only loopback.
           doCheck = true;
           meta = {

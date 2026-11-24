@@ -971,10 +971,7 @@ mod tests {
             ),
             (Some("CAR"), Some(21000.0), Some("google"))
         );
-        assert_eq!(
-            legs[0]["legGeometry"]["length"], 0,
-            "no Google geometry"
-        );
+        assert_eq!(legs[0]["legGeometry"]["length"], 0, "no Google geometry");
         assert_eq!(legs[0]["from"]["name"], "START");
         assert_eq!(v["requestParameters"]["directModes"], "CAR");
     }

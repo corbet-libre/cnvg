@@ -40,7 +40,7 @@ What counts as "MOTIS found nothing" follows what was requested:
 
 On a miss, in this order:
 
-1. **Google**, if a key file is configured, the request is one Google can honour completely, and (always) the
+1. **Google**, if a key file is configured (for routes also `CNVG_GOOGLE_ROUTES=true`, off by default), the request is one Google can honour completely, and (always) the
    token check is on. Plan uses the Routes API `computeRoutes` (`TRANSIT`; `DRIVE` with `TRAFFIC_AWARE`;
    `BICYCLE`; `WALK`) at the request's time. Geocode uses the Geocoding API restricted to `country:CH|country:LI`.
    Google is asked only when every parameter is one it can honour: `fromPlace`/`toPlace` as coordinates, `time`,
@@ -108,7 +108,7 @@ Without that path nothing is cached. Only `200` answers are stored, and a plan r
   and none is deleted. The degraded variants are MOTIS calls and are
   cached like any other, so an expensive failing search is paid once per data version.
 - **Google answers** are keyed by the normalised request and live for `CNVG_GOOGLE_CACHE_TTL` (default 30 days).
-  Operators set the TTL and comply with their provider's terms. Refusals and "found nothing" are not cached.
+  Operators set the TTL and comply with their provider's terms. Refusals and failures are not cached; a genuine "found nothing" is, with the same TTL, so an impossible request costs one Google call per TTL.
 - **Normalised request:** parameters sorted by name; `time` reduced to its instant; free text with collapsed
   whitespace; the three mode sets (`transitModes`, `preTransitModes`, `postTransitModes`) sorted; every other list
   keeps its order (the first mode or language decides the answer, and `one-to-many` answers follow `many`);
@@ -127,7 +127,7 @@ Without that path nothing is cached. Only `200` answers are stored, and a plan r
   answers only.
 - **Compression:** cached bodies are stored zstd-compressed (level 3) and decompressed byte-for-byte on a hit. Entries of the
   earlier uncompressed format are dropped when the store is opened (its table is deleted).
-- redb keeps its own page cache in memory; its default is its own bound, and cnvg sets nothing.
+- redb's in-memory page cache is limited to `CNVG_CACHE_MEM_BYTES` (default 64 MiB).
 
 ## Attribution (`/attribution`)
 
@@ -159,7 +159,9 @@ closed: a variable that is set but empty is an error, and authentication must be
 | `CNVG_MANIFEST_PATH` | the bundle manifest to read the timetable window from; default `<bundle>/manifest.json` of the serving file; without a window nothing is shifted |
 | `CNVG_GOOGLE_CACHE_TTL` | lifetime of a cached Google answer: seconds or `30d`, `12h`, `90m`, `3600s`; default 30 days |
 | `CNVG_GOOGLE_NO_STORE` | `true` adds `Cache-Control: no-store` to Google answers; default `false` |
-| `CNVG_TIMEOUT_SECS` | timeout for every call to MOTIS and Google, default **60 (PROVISIONAL, awaiting Yves's approval)**; MOTIS's own routing timeout is 90 s |
+| `CNVG_GOOGLE_ROUTES` | `true` lets route misses call the Google Routes API; default `false`: route misses go straight to the MOTIS variants (the geocode fallback is separate); needs `CNVG_GOOGLE_KEY_FILE` |
+| `CNVG_CACHE_MEM_BYTES` | page cache the store may keep in memory: bytes, or `64M`, `1G`; default 64 MiB |
+| `CNVG_TIMEOUT_SECS` | timeout for every call to MOTIS and Google, default 60; MOTIS's own routing timeout is 90 s |
 
 Secrets are read from files and never logged. The log has one line per request (path, status, source), without the
 query. SIGTERM finishes in-flight requests before exiting.

@@ -82,9 +82,17 @@ fn now() -> u64 {
 }
 
 impl Cache {
-    /// Opens (or creates) the store at `path`.
+    /// Opens (or creates) the store at `path` with the default page cache (64 MiB).
     pub fn open(path: &Path) -> Result<Cache, String> {
-        let db = Database::create(path).map_err(|e| format!("cache {}: {e}", path.display()))?;
+        Cache::open_with(path, crate::config::DEFAULT_CACHE_MEM_BYTES)
+    }
+
+    /// Opens (or creates) the store at `path`; the store keeps at most `mem_bytes` of pages in memory.
+    pub fn open_with(path: &Path, mem_bytes: usize) -> Result<Cache, String> {
+        let db = Database::builder()
+            .set_cache_size(mem_bytes)
+            .create(path)
+            .map_err(|e| format!("cache {}: {e}", path.display()))?;
         let w = db.begin_write().map_err(|e| e.to_string())?;
         // Entries of the old, uncompressed format are dropped.
         let _ = w.delete_table(OLD_TABLE);
@@ -256,6 +264,13 @@ mod tests {
         assert!(c.get("m|v1|x".into()).await.is_none());
         let r = c.db.begin_read().unwrap();
         assert!(r.open_table(OLD_TABLE).is_err(), "the old table is gone");
+    }
+
+    #[tokio::test]
+    async fn the_page_cache_size_is_a_setting() {
+        let c = Cache::open_with(&tmp("mem"), 1 << 20).unwrap();
+        c.put("g|x".into(), entry(0, "v")).await;
+        assert_eq!(c.get("g|x".into()).await.unwrap().body, b"v");
     }
 
     #[test]

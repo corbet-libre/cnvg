@@ -28,6 +28,8 @@ const REVERSE: &str = "/api/v1/reverse-geocode";
 const ONE_TO_MANY: &str = "/api/v1/one-to-many";
 const HEALTH: &str = "/health";
 const ATTRIBUTION: &str = "/attribution";
+/// Marks a cache entry that records "Google found nothing" (no body).
+const NOTHING_MARK: &str = "x-cnvg-nothing";
 
 /// The notices apps must show next to what cnvg returns. Static, public, never touches MOTIS or Google.
 pub const ATTRIBUTION_JSON: &str = r#"{"notices":[
@@ -171,7 +173,11 @@ pub fn try_router(cfg: Config) -> Result<Router, String> {
         .timeout(Duration::from_secs(cfg.timeout_secs))
         .build()
         .map_err(|e| e.to_string())?;
-    let cache = cfg.cache_path.as_deref().map(Cache::open).transpose()?;
+    let cache = cfg
+        .cache_path
+        .as_deref()
+        .map(|p| Cache::open_with(p, cfg.cache_mem_bytes))
+        .transpose()?;
     let serving = cfg.serving_path.clone().map(|path| Serving {
         seen: Mutex::new(read_served(&path)),
         path,
@@ -569,6 +575,11 @@ async fn google_call(
         if let (Some(c), Some(k)) = (&st.cache, &key)
             && let Some(e) = c.get(k.clone()).await
         {
+            if e.headers.iter().any(|(k, _)| k == NOTHING_MARK) {
+                // Google already said it found nothing for this request, within the TTL.
+                eprintln!("cnvg: google found nothing (remembered)");
+                return None;
+            }
             let remaining = e.expiry.saturating_sub(now_secs());
             return Some(Upstream {
                 status: StatusCode::OK,
@@ -601,6 +612,15 @@ async fn google_call(
             }
             Outcome::Nothing => {
                 eprintln!("cnvg: google found nothing");
+                // A genuine empty answer is remembered for the TTL (refusals and failures never are).
+                if let (Some(c), Some(k)) = (&st.cache, key) {
+                    let entry = Entry {
+                        expiry: now_secs() + st.cfg.google_cache_ttl_secs,
+                        headers: vec![(NOTHING_MARK.into(), "1".into())],
+                        body: vec![],
+                    };
+                    c.put(k, entry).await;
+                }
                 None
             }
             Outcome::Unavailable(why) => {
@@ -659,7 +679,8 @@ async fn plan_fallback(st: &State, q: &Query, qm: &Query, first: Upstream) -> (U
     if !plan_missed(&first.body, kind) {
         return (first, Source::Motis);
     }
-    if let Some(keyfile) = &st.cfg.google_key_file
+    if st.cfg.google_routes
+        && let Some(keyfile) = &st.cfg.google_key_file
         && let Some(req) = google::plan_request(q, OffsetDateTime::now_utc().unix_timestamp())
     {
         let live = async {

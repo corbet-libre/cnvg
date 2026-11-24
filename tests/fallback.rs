@@ -192,6 +192,7 @@ async fn rig_full(
     if let Some(k) = google_key {
         std::fs::write(dir.join("key"), format!("{k}\n")).unwrap();
         cfg.google_key_file = Some(dir.join("key"));
+        cfg.google_routes = true;
     }
     if let Some(t) = tokens {
         std::fs::write(dir.join("tokens"), t).unwrap();
@@ -1000,4 +1001,79 @@ fn a_bad_cache_file_stops_startup_with_an_error() {
         "a file held by another instance is an error"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn google_routes_are_off_unless_switched_on() {
+    let r = rig_full(Some("ok"), Some("t\n"), 60, |cfg, _| {
+        cfg.google_routes = false
+    })
+    .await;
+    let a = get_with(&format!("{}{CAR}", r.cnvg), Some("Bearer t")).await;
+    assert_eq!(
+        a.source.as_deref(),
+        Some("motis-car-dropoff"),
+        "route misses go straight to the MOTIS variant"
+    );
+    let b = get_with(&format!("{}{TRANSIT}", r.cnvg), Some("Bearer t")).await;
+    assert_eq!(b.source.as_deref(), Some("motis-bike-access"));
+    assert_eq!(
+        r.counts.google.load(SeqCst),
+        0,
+        "the Routes API is never called"
+    );
+    // The geocode fallback is separate and still available.
+    let g = get_with(
+        &format!("{}/api/v1/geocode?text=nowhere&cnvgFinal=true", r.cnvg),
+        Some("Bearer t"),
+    )
+    .await;
+    assert_eq!(g.source.as_deref(), Some("google"));
+    assert_eq!(r.counts.google.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_genuine_nothing_is_remembered_but_refusals_are_not() {
+    let rem = rig_full(Some("empty"), Some("t\n"), 60, |cfg, dir| {
+        with_cache(cfg, dir);
+        cfg.google_cache_ttl_secs = 3600;
+    })
+    .await;
+    let g = format!("{}/api/v1/geocode?text=nowhere&cnvgFinal=true", rem.cnvg);
+    for _ in 0..3 {
+        let a = get_with(&g, Some("Bearer t")).await;
+        assert_eq!(
+            (a.source.as_deref(), a.body.as_str()),
+            (Some("motis"), "[]")
+        );
+    }
+    assert_eq!(
+        rem.counts.google.load(SeqCst),
+        1,
+        "asked once, then remembered"
+    );
+    let car = format!("{}{CAR}", rem.cnvg);
+    for _ in 0..3 {
+        assert_eq!(
+            get_with(&car, Some("Bearer t")).await.source.as_deref(),
+            Some("motis-car-dropoff")
+        );
+    }
+    assert_eq!(
+        rem.counts.google.load(SeqCst),
+        2,
+        "one more call for the route, then remembered too"
+    );
+    // A refusal (quota) is asked again every time.
+    let ref_ = rig_full(Some("quota"), Some("t\n"), 60, |cfg, dir| {
+        with_cache(cfg, dir)
+    })
+    .await;
+    let g2 = format!("{}/api/v1/geocode?text=nowhere&cnvgFinal=true", ref_.cnvg);
+    for _ in 0..3 {
+        get_with(&g2, Some("Bearer t")).await;
+    }
+    assert_eq!(ref_.counts.google.load(SeqCst), 3);
+    let _ = std::fs::remove_dir_all(&rem.dir);
+    let _ = std::fs::remove_dir_all(&ref_.dir);
 }

@@ -4,14 +4,17 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// Provisional default for [`Config::timeout_secs`]. Awaiting the owner's approval; MOTIS's own routing
-/// timeout is 90 s, so this is shorter than the engine's.
-pub const PROVISIONAL_TIMEOUT_SECS: u64 = 60;
+/// Default for [`Config::timeout_secs`], approved for now (it stays configurable). MOTIS's own routing timeout
+/// is 90 s, so this is shorter than the engine's.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
+
+/// Default for [`Config::cache_mem_bytes`]: 64 MiB of page cache for the store.
+pub const DEFAULT_CACHE_MEM_BYTES: usize = 64 << 20;
 
 /// Public default for [`Config::google_cache_ttl_secs`]: 30 days. Operators set their own value.
 pub const DEFAULT_GOOGLE_CACHE_TTL_SECS: u64 = 30 * 24 * 3600;
 
-const KEYS: [&str; 11] = [
+const KEYS: [&str; 13] = [
     "CNVG_MOTIS_URL",
     "CNVG_LISTEN",
     "CNVG_GOOGLE_KEY_FILE",
@@ -23,6 +26,8 @@ const KEYS: [&str; 11] = [
     "CNVG_MANIFEST_PATH",
     "CNVG_GOOGLE_CACHE_TTL",
     "CNVG_GOOGLE_NO_STORE",
+    "CNVG_GOOGLE_ROUTES",
+    "CNVG_CACHE_MEM_BYTES",
 ];
 
 /// Everything cnvg needs at runtime. Secrets are file paths, never values.
@@ -52,6 +57,11 @@ pub struct Config {
     pub google_cache_ttl_secs: u64,
     /// Send `Cache-Control: no-store` on Google answers. Off by default.
     pub google_no_store: bool,
+    /// Call the Google Routes API for route misses. Off by default: with it off, route misses go straight to
+    /// the MOTIS variants. The geocode fallback does not depend on it.
+    pub google_routes: bool,
+    /// Page cache the store may keep in memory, in bytes.
+    pub cache_mem_bytes: usize,
     /// Google Routes API endpoint (tests point this at a fake).
     pub google_routes_url: String,
     /// Google Geocoding API endpoint (tests point this at a fake).
@@ -66,12 +76,14 @@ impl Config {
             listen: "127.0.0.1:8081".into(),
             google_key_file: None,
             token_file: None,
-            timeout_secs: PROVISIONAL_TIMEOUT_SECS,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
             cache_path: None,
             serving_path: None,
             manifest_path: None,
             google_cache_ttl_secs: DEFAULT_GOOGLE_CACHE_TTL_SECS,
             google_no_store: false,
+            google_routes: false,
+            cache_mem_bytes: DEFAULT_CACHE_MEM_BYTES,
             google_routes_url: "https://routes.googleapis.com/directions/v2:computeRoutes".into(),
             google_geocode_url: "https://maps.googleapis.com/maps/api/geocode/json".into(),
         }
@@ -139,6 +151,21 @@ impl Config {
                 _ => return Err("CNVG_GOOGLE_NO_STORE must be true or false".into()),
             };
         }
+        if let Some(v) = vars.get("CNVG_GOOGLE_ROUTES") {
+            cfg.google_routes = match v.trim() {
+                "true" => true,
+                "false" => false,
+                _ => return Err("CNVG_GOOGLE_ROUTES must be true or false".into()),
+            };
+            if cfg.google_routes && !vars.contains_key("CNVG_GOOGLE_KEY_FILE") {
+                return Err("CNVG_GOOGLE_ROUTES=true needs CNVG_GOOGLE_KEY_FILE".into());
+            }
+        }
+        if let Some(v) = vars.get("CNVG_CACHE_MEM_BYTES") {
+            cfg.cache_mem_bytes = parse_bytes(v).ok_or(
+                "CNVG_CACHE_MEM_BYTES must be a positive size such as 67108864, 64M or 1G",
+            )?;
+        }
         let auth_off = match vars.get("CNVG_AUTH").map(|v| v.trim()) {
             None => false,
             Some("off") => true,
@@ -160,6 +187,22 @@ impl Config {
         }
         Ok(cfg)
     }
+}
+
+/// Parses a positive size in bytes: plain, or with the suffix `k`, `m` or `g` (powers of 1024).
+pub fn parse_bytes(v: &str) -> Option<usize> {
+    let v = v.trim();
+    let (n, unit) = match v.chars().last()?.to_ascii_lowercase() {
+        'g' => (&v[..v.len() - 1], 1usize << 30),
+        'm' => (&v[..v.len() - 1], 1 << 20),
+        'k' => (&v[..v.len() - 1], 1 << 10),
+        _ => (v, 1),
+    };
+    n.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
+        .and_then(|n| n.checked_mul(unit))
 }
 
 /// Parses a positive duration: plain seconds, or a number with the suffix `s`, `m`, `h` or `d`.
@@ -209,7 +252,7 @@ mod tests {
             vars("# c\nCNVG_MOTIS_URL=\"http://m:8080/\"\n\nCNVG_TOKEN_FILE = /run/t\n").unwrap();
         assert_eq!(cfg.motis_url, "http://m:8080");
         assert_eq!(cfg.listen, "127.0.0.1:8081");
-        assert_eq!(cfg.timeout_secs, PROVISIONAL_TIMEOUT_SECS);
+        assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
         assert!(cfg.google_key_file.is_none());
         assert_eq!(cfg.token_file.unwrap().to_str(), Some("/run/t"));
     }
@@ -290,6 +333,33 @@ mod tests {
                 parse_duration("x")
             ),
             (Some(5400), Some(3600), Some(43_200), None)
+        );
+    }
+
+    #[test]
+    fn routes_and_memory_settings() {
+        let base = "CNVG_MOTIS_URL=http://m\nCNVG_TOKEN_FILE=/t\n";
+        let cfg = vars(base).unwrap();
+        assert_eq!((cfg.google_routes, cfg.cache_mem_bytes), (false, 64 << 20));
+        let cfg = vars(&format!(
+            "{base}CNVG_GOOGLE_KEY_FILE=/k\nCNVG_GOOGLE_ROUTES=true\nCNVG_CACHE_MEM_BYTES=128M\n"
+        ))
+        .unwrap();
+        assert_eq!((cfg.google_routes, cfg.cache_mem_bytes), (true, 128 << 20));
+        assert!(
+            vars(&format!("{base}CNVG_GOOGLE_ROUTES=true\n")).is_err(),
+            "routes need a key"
+        );
+        assert!(vars(&format!("{base}CNVG_GOOGLE_ROUTES=yes\n")).is_err());
+        assert!(vars(&format!("{base}CNVG_CACHE_MEM_BYTES=0\n")).is_err());
+        assert_eq!(
+            (
+                parse_bytes("64M"),
+                parse_bytes("1g"),
+                parse_bytes("4096"),
+                parse_bytes("x")
+            ),
+            (Some(64 << 20), Some(1 << 30), Some(4096), None)
         );
     }
 

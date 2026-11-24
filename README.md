@@ -127,7 +127,8 @@ Without that path nothing is cached. Only `200` answers are stored, and a plan r
   answers only.
 - **Compression:** cached bodies are stored zstd-compressed (level 3) and decompressed byte-for-byte on a hit. Entries of the
   earlier uncompressed format are dropped when the store is opened (its table is deleted).
-- redb's in-memory page cache is limited to `CNVG_CACHE_MEM_BYTES` (default 64 MiB).
+- redb's in-memory page cache has no limit of cnvg's: unset, the store's own default applies. A deployment may set
+  `CNVG_CACHE_MEM_BYTES`.
 
 ## Attribution (`/attribution`)
 
@@ -160,7 +161,7 @@ closed: a variable that is set but empty is an error, and authentication must be
 | `CNVG_GOOGLE_CACHE_TTL` | lifetime of a cached Google answer: seconds or `30d`, `12h`, `90m`, `3600s`; default 30 days |
 | `CNVG_GOOGLE_NO_STORE` | `true` adds `Cache-Control: no-store` to Google answers; default `false` |
 | `CNVG_GOOGLE_ROUTES` | `true` lets route misses call the Google Routes API; default `false`: route misses go straight to the MOTIS variants (the geocode fallback is separate); needs `CNVG_GOOGLE_KEY_FILE` |
-| `CNVG_CACHE_MEM_BYTES` | page cache the store may keep in memory: bytes, or `64M`, `1G`; default 64 MiB |
+| `CNVG_CACHE_MEM_BYTES` | optional limit on the store's in-memory page cache: bytes, or `64M`, `1G`; unset = the store's own default (no limit of ours) |
 | `CNVG_TIMEOUT_SECS` | timeout for every call to MOTIS and Google, default 60; MOTIS's own routing timeout is 90 s |
 
 Secrets are read from files and never logged. The log has one line per request (path, status, source), without the

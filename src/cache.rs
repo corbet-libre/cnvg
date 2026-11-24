@@ -82,15 +82,19 @@ fn now() -> u64 {
 }
 
 impl Cache {
-    /// Opens (or creates) the store at `path` with the default page cache (64 MiB).
+    /// Opens (or creates) the store at `path` with the store's own page cache default.
     pub fn open(path: &Path) -> Result<Cache, String> {
-        Cache::open_with(path, crate::config::DEFAULT_CACHE_MEM_BYTES)
+        Cache::open_with(path, None)
     }
 
-    /// Opens (or creates) the store at `path`; the store keeps at most `mem_bytes` of pages in memory.
-    pub fn open_with(path: &Path, mem_bytes: usize) -> Result<Cache, String> {
-        let db = Database::builder()
-            .set_cache_size(mem_bytes)
+    /// Opens (or creates) the store at `path`; `mem_bytes` limits the pages kept in memory, `None` leaves the
+    /// store's own default.
+    pub fn open_with(path: &Path, mem_bytes: Option<usize>) -> Result<Cache, String> {
+        let mut b = Database::builder();
+        if let Some(n) = mem_bytes {
+            b.set_cache_size(n);
+        }
+        let db = b
             .create(path)
             .map_err(|e| format!("cache {}: {e}", path.display()))?;
         let w = db.begin_write().map_err(|e| e.to_string())?;
@@ -268,7 +272,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_page_cache_size_is_a_setting() {
-        let c = Cache::open_with(&tmp("mem"), 1 << 20).unwrap();
+        let c = Cache::open_with(&tmp("mem"), Some(1 << 20)).unwrap();
         c.put("g|x".into(), entry(0, "v")).await;
         assert_eq!(c.get("g|x".into()).await.unwrap().body, b"v");
     }

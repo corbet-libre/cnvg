@@ -8,9 +8,6 @@ use std::path::PathBuf;
 /// is 90 s, so this is shorter than the engine's.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
-/// Default for [`Config::cache_mem_bytes`]: 64 MiB of page cache for the store.
-pub const DEFAULT_CACHE_MEM_BYTES: usize = 64 << 20;
-
 /// Public default for [`Config::google_cache_ttl_secs`]: 30 days. Operators set their own value.
 pub const DEFAULT_GOOGLE_CACHE_TTL_SECS: u64 = 30 * 24 * 3600;
 
@@ -60,8 +57,9 @@ pub struct Config {
     /// Call the Google Routes API for route misses. Off by default: with it off, route misses go straight to
     /// the MOTIS variants. The geocode fallback does not depend on it.
     pub google_routes: bool,
-    /// Page cache the store may keep in memory, in bytes.
-    pub cache_mem_bytes: usize,
+    /// Page cache the store may keep in memory, in bytes. `None` leaves the store's own default; cnvg sets no
+    /// limit (a deployment may).
+    pub cache_mem_bytes: Option<usize>,
     /// Google Routes API endpoint (tests point this at a fake).
     pub google_routes_url: String,
     /// Google Geocoding API endpoint (tests point this at a fake).
@@ -83,7 +81,7 @@ impl Config {
             google_cache_ttl_secs: DEFAULT_GOOGLE_CACHE_TTL_SECS,
             google_no_store: false,
             google_routes: false,
-            cache_mem_bytes: DEFAULT_CACHE_MEM_BYTES,
+            cache_mem_bytes: None,
             google_routes_url: "https://routes.googleapis.com/directions/v2:computeRoutes".into(),
             google_geocode_url: "https://maps.googleapis.com/maps/api/geocode/json".into(),
         }
@@ -162,7 +160,7 @@ impl Config {
             }
         }
         if let Some(v) = vars.get("CNVG_CACHE_MEM_BYTES") {
-            cfg.cache_mem_bytes = parse_bytes(v).ok_or(
+            cfg.cache_mem_bytes = parse_bytes(v).map(Some).ok_or(
                 "CNVG_CACHE_MEM_BYTES must be a positive size such as 67108864, 64M or 1G",
             )?;
         }
@@ -340,12 +338,15 @@ mod tests {
     fn routes_and_memory_settings() {
         let base = "CNVG_MOTIS_URL=http://m\nCNVG_TOKEN_FILE=/t\n";
         let cfg = vars(base).unwrap();
-        assert_eq!((cfg.google_routes, cfg.cache_mem_bytes), (false, 64 << 20));
+        assert_eq!((cfg.google_routes, cfg.cache_mem_bytes), (false, None));
         let cfg = vars(&format!(
             "{base}CNVG_GOOGLE_KEY_FILE=/k\nCNVG_GOOGLE_ROUTES=true\nCNVG_CACHE_MEM_BYTES=128M\n"
         ))
         .unwrap();
-        assert_eq!((cfg.google_routes, cfg.cache_mem_bytes), (true, 128 << 20));
+        assert_eq!(
+            (cfg.google_routes, cfg.cache_mem_bytes),
+            (true, Some(128 << 20))
+        );
         assert!(
             vars(&format!("{base}CNVG_GOOGLE_ROUTES=true\n")).is_err(),
             "routes need a key"

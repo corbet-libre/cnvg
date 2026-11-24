@@ -5,6 +5,7 @@
 //! MOTIS finds nothing, an in-memory cache of the Google answers only, and optional bearer authentication.
 
 pub mod app;
+pub mod cache;
 pub mod config;
 pub mod google;
 pub mod query;

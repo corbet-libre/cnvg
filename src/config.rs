@@ -8,13 +8,20 @@ use std::path::PathBuf;
 /// timeout is 90 s, so this is shorter than the engine's.
 pub const PROVISIONAL_TIMEOUT_SECS: u64 = 60;
 
-const KEYS: [&str; 6] = [
+/// Public default for [`Config::google_cache_ttl_secs`]: 30 days. Operators set their own value.
+pub const DEFAULT_GOOGLE_CACHE_TTL_SECS: u64 = 30 * 24 * 3600;
+
+const KEYS: [&str; 10] = [
     "CNVG_MOTIS_URL",
     "CNVG_LISTEN",
     "CNVG_GOOGLE_KEY_FILE",
     "CNVG_TOKEN_FILE",
     "CNVG_AUTH",
     "CNVG_TIMEOUT_SECS",
+    "CNVG_CACHE_PATH",
+    "CNVG_MANIFEST_PATH",
+    "CNVG_GOOGLE_CACHE_TTL",
+    "CNVG_GOOGLE_NO_STORE",
 ];
 
 /// Everything cnvg needs at runtime. Secrets are file paths, never values.
@@ -30,6 +37,16 @@ pub struct Config {
     pub token_file: Option<PathBuf>,
     /// Timeout for every call to MOTIS and Google, in seconds. A timeout answers 504.
     pub timeout_secs: u64,
+    /// Path of the persistent cache (an embedded database file). `None` disables caching altogether.
+    pub cache_path: Option<PathBuf>,
+    /// The data bundle's manifest. Its content identifies the data version that MOTIS answers are cached
+    /// under; without it MOTIS answers are not cached (the version is unknown).
+    pub manifest_path: Option<PathBuf>,
+    /// How long a cached Google answer lives, in seconds. Operators set this and comply with their
+    /// provider's terms; the public default is 30 days.
+    pub google_cache_ttl_secs: u64,
+    /// Send `Cache-Control: no-store` on Google answers. Off by default.
+    pub google_no_store: bool,
     /// Google Routes API endpoint (tests point this at a fake).
     pub google_routes_url: String,
     /// Google Geocoding API endpoint (tests point this at a fake).
@@ -45,6 +62,10 @@ impl Config {
             google_key_file: None,
             token_file: None,
             timeout_secs: PROVISIONAL_TIMEOUT_SECS,
+            cache_path: None,
+            manifest_path: None,
+            google_cache_ttl_secs: DEFAULT_GOOGLE_CACHE_TTL_SECS,
+            google_no_store: false,
             google_routes_url: "https://routes.googleapis.com/directions/v2:computeRoutes".into(),
             google_geocode_url: "https://maps.googleapis.com/maps/api/geocode/json".into(),
         }
@@ -94,6 +115,23 @@ impl Config {
                 .filter(|n| *n > 0)
                 .ok_or("CNVG_TIMEOUT_SECS must be a positive integer")?;
         }
+        cfg.cache_path = vars.get("CNVG_CACHE_PATH").map(PathBuf::from);
+        cfg.manifest_path = vars.get("CNVG_MANIFEST_PATH").map(PathBuf::from);
+        if cfg.manifest_path.is_some() && cfg.cache_path.is_none() {
+            return Err("CNVG_MANIFEST_PATH needs CNVG_CACHE_PATH".into());
+        }
+        if let Some(v) = vars.get("CNVG_GOOGLE_CACHE_TTL") {
+            cfg.google_cache_ttl_secs = parse_duration(v).ok_or(
+                "CNVG_GOOGLE_CACHE_TTL must be a positive duration such as 30d, 12h, 90m or 3600s",
+            )?;
+        }
+        if let Some(v) = vars.get("CNVG_GOOGLE_NO_STORE") {
+            cfg.google_no_store = match v.trim() {
+                "true" => true,
+                "false" => false,
+                _ => return Err("CNVG_GOOGLE_NO_STORE must be true or false".into()),
+            };
+        }
         let auth_off = match vars.get("CNVG_AUTH").map(|v| v.trim()) {
             None => false,
             Some("off") => true,
@@ -115,6 +153,23 @@ impl Config {
         }
         Ok(cfg)
     }
+}
+
+/// Parses a positive duration: plain seconds, or a number with the suffix `s`, `m`, `h` or `d`.
+pub fn parse_duration(v: &str) -> Option<u64> {
+    let v = v.trim();
+    let (n, unit) = match v.chars().last()? {
+        'd' => (&v[..v.len() - 1], 86_400),
+        'h' => (&v[..v.len() - 1], 3_600),
+        'm' => (&v[..v.len() - 1], 60),
+        's' => (&v[..v.len() - 1], 1),
+        _ => (v, 1),
+    };
+    n.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .map(|n| n * unit)
 }
 
 /// Parses `KEY=VALUE` lines; blank lines and `#` comments are skipped, quotes around values are stripped.
@@ -185,6 +240,45 @@ mod tests {
         assert!(vars("CNVG_MOTIS_URL=http://m\nCNVG_AUTH=off\nCNVG_GOOGLE_KEY_FILE=/k\n").is_err());
         assert!(
             vars("CNVG_MOTIS_URL=http://m\nCNVG_TOKEN_FILE=/t\nCNVG_GOOGLE_KEY_FILE=/k\n").is_ok()
+        );
+    }
+
+    #[test]
+    fn cache_settings() {
+        let base = "CNVG_MOTIS_URL=http://m\nCNVG_AUTH=off\n";
+        let cfg = vars(base).unwrap();
+        assert_eq!(
+            (
+                cfg.cache_path,
+                cfg.google_cache_ttl_secs,
+                cfg.google_no_store
+            ),
+            (None, DEFAULT_GOOGLE_CACHE_TTL_SECS, false)
+        );
+        let cfg = vars(&format!("{base}CNVG_CACHE_PATH=/c.redb\nCNVG_MANIFEST_PATH=/m.json\nCNVG_GOOGLE_CACHE_TTL=7d\nCNVG_GOOGLE_NO_STORE=true\n")).unwrap();
+        assert_eq!(
+            (
+                cfg.google_cache_ttl_secs,
+                cfg.google_no_store,
+                cfg.manifest_path.is_some()
+            ),
+            (7 * 86_400, true, true)
+        );
+        assert!(
+            vars(&format!("{base}CNVG_MANIFEST_PATH=/m.json\n")).is_err(),
+            "a manifest needs a cache"
+        );
+        assert!(vars(&format!("{base}CNVG_CACHE_PATH=\n")).is_err());
+        assert!(vars(&format!("{base}CNVG_GOOGLE_CACHE_TTL=0\n")).is_err());
+        assert!(vars(&format!("{base}CNVG_GOOGLE_NO_STORE=maybe\n")).is_err());
+        assert_eq!(
+            (
+                parse_duration("90m"),
+                parse_duration("3600"),
+                parse_duration("12h"),
+                parse_duration("x")
+            ),
+            (Some(5400), Some(3600), Some(43_200), None)
         );
     }
 

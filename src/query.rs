@@ -71,6 +71,29 @@ impl Query {
         s.finish()
     }
 
+    /// The normalised cache key for a path. Equivalent requests share it; different ones never do:
+    ///
+    /// - parameters are sorted by name (a repeated name keeps its value order);
+    /// - lists keep their order (the first item decides a mode or a language, and one-to-many answers follow
+    ///   `many`), except the three mode sets, which are sorted and deduplicated;
+    /// - `time` is its unix instant, so offsets of the same instant agree; free text has its whitespace collapsed;
+    /// - coordinates are kept exact, because answers echo them;
+    /// - `cnvgFinal` is ours and not part of the question.
+    pub fn cache_key(&self, path: &str) -> String {
+        let mut norm: Vec<(String, String)> = self
+            .pairs
+            .iter()
+            .filter(|(k, _)| k != "cnvgFinal")
+            .map(|(k, v)| (k.clone(), normalise_value(k, v.trim())))
+            .collect();
+        norm.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut s = form_urlencoded::Serializer::new(String::new());
+        for (k, v) in &norm {
+            s.append_pair(k, v);
+        }
+        format!("{path}?{}", s.finish())
+    }
+
     /// Classifies a plan request. See [`PlanKind`].
     pub fn plan_kind(&self) -> PlanKind {
         let no_transit = self.list("transitModes").is_some_and(|m| m.is_empty());
@@ -83,6 +106,28 @@ impl Query {
         } else {
             PlanKind::Transit
         }
+    }
+}
+
+const SET_PARAMS: [&str; 3] = ["transitModes", "preTransitModes", "postTransitModes"];
+
+fn normalise_value(key: &str, v: &str) -> String {
+    if SET_PARAMS.contains(&key) {
+        let mut items: Vec<&str> = v
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        items.sort_unstable();
+        items.dedup();
+        return items.join(",");
+    }
+    match key {
+        "time" => time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339)
+            .map(|d| format!("@{}", d.unix_timestamp()))
+            .unwrap_or_else(|_| v.to_string()),
+        "text" => v.split_whitespace().collect::<Vec<_>>().join(" "),
+        _ => v.to_string(),
     }
 }
 
@@ -114,6 +159,55 @@ mod tests {
             "nixgeo's street-only convention"
         );
         assert_eq!(k("maxTravelTime=90"), PlanKind::Transit);
+    }
+
+    fn key(p: &str, q: &str) -> String {
+        Query::parse(Some(q)).cache_key(p)
+    }
+
+    #[test]
+    fn equivalent_requests_share_a_key() {
+        let a = key(
+            "/api/v6/plan",
+            "fromPlace=47.1,8.5&toPlace=46,7&time=2026-12-01T07:00:00Z&transitModes=RAIL,BUS&cnvgFinal=true",
+        );
+        let b = key(
+            "/api/v6/plan",
+            "time=2026-12-01T08%3A00%3A00%2B01%3A00&transitModes=BUS,RAIL&toPlace=46,7&fromPlace=47.1,8.5",
+        );
+        assert_eq!(a, b);
+        assert_eq!(
+            key("/api/v1/geocode", "text=%20Bahnhofstrasse%20%201,+Zug"),
+            key("/api/v1/geocode", "text=Bahnhofstrasse+1,+Zug")
+        );
+    }
+
+    #[test]
+    fn order_sensitive_lists_keep_their_order() {
+        // BRGEO M1: the first mode / language decides the answer.
+        assert_ne!(
+            key("/p", "directModes=CAR,WALK"),
+            key("/p", "directModes=WALK,CAR")
+        );
+        assert_ne!(key("/p", "language=de,fr"), key("/p", "language=fr,de"));
+        assert_ne!(
+            key("/api/v1/one-to-many", "many=1,2&many=3,4"),
+            key("/api/v1/one-to-many", "many=3,4&many=1,2")
+        );
+    }
+
+    #[test]
+    fn different_requests_differ() {
+        assert_ne!(
+            key("/p", "fromPlace=47.1,8.5"),
+            key("/p", "fromPlace=47.1,8.6")
+        );
+        assert_ne!(key("/p", "a=1"), key("/q", "a=1"));
+        assert_ne!(
+            key("/p", "time=2026-12-01T07:00:00Z"),
+            key("/p", "time=2026-12-01T07:00:01Z")
+        );
+        assert_ne!(key("/p", "text=a"), key("/p", "text=A"));
     }
 
     #[test]

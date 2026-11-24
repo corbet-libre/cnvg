@@ -32,6 +32,7 @@ fn pairs(f: &Value, k: &str) -> Vec<Pair> {
 struct Answer {
     status: u16,
     source: Option<String>,
+    cache: Option<String>,
     body: Vec<u8>,
 }
 
@@ -42,6 +43,10 @@ async fn get(url: String) -> Answer {
         source: r
             .headers()
             .get("cnvg-source")
+            .map(|v| v.to_str().unwrap().to_string()),
+        cache: r
+            .headers()
+            .get("cnvg-cache")
             .map(|v| v.to_str().unwrap().to_string()),
         body: r.bytes().await.unwrap().to_vec(),
     }
@@ -245,6 +250,109 @@ async fn live() {
     assert_eq!(
         (g.status, g.source.as_deref(), g.body.as_slice()),
         (200, Some("motis"), b"[]".as_slice())
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// The persistent cache against a real MOTIS: a repeat is served from the file, a new data version
+/// (a changed manifest) invalidates it.
+#[tokio::test]
+async fn live_cache() {
+    let Ok(motis) = std::env::var("CNVG_LIVE_MOTIS") else {
+        eprintln!("CNVG_LIVE_MOTIS not set: skipping the live cache test");
+        return;
+    };
+    let f = fixture();
+    let dir = std::env::temp_dir().join(format!("cnvg-live-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("manifest.json");
+    std::fs::write(&manifest, "{\"bundle\":\"live-one\"}").unwrap();
+    let mut cfg = cnvg::config::Config::new(&motis);
+    cfg.cache_path = Some(dir.join("cache.redb"));
+    cfg.manifest_path = Some(manifest.clone());
+    let cnvg = serve(cnvg::app::router(cfg)).await;
+    let flag = |a: &reqwest::Response| {
+        a.headers()
+            .get("cnvg-cache")
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    let timed = |u: String| async move {
+        let t = std::time::Instant::now();
+        let r = reqwest::get(u).await.unwrap();
+        let hdr = (
+            r.headers()
+                .get("cnvg-cache")
+                .map(|v| v.to_str().unwrap().to_string()),
+            r.headers()
+                .get("cnvg-source")
+                .map(|v| v.to_str().unwrap().to_string()),
+        );
+        (hdr, r.bytes().await.unwrap().to_vec(), t.elapsed())
+    };
+    let _ = flag;
+
+    // A failing car pair is the expensive case (an exhaustive search, then CAR_DROPOFF).
+    let p = pairs(&f, "car_fail")[0];
+    let url = plan_url(
+        &cnvg,
+        &p,
+        "&transitModes=&directModes=CAR&maxDirectTime=172800",
+    );
+    let (h1, b1, t1) = timed(url.clone()).await;
+    let (h2, b2, t2) = timed(url.clone()).await;
+    assert_eq!(
+        (h1.0.as_deref(), h1.1.as_deref()),
+        (Some("miss"), Some("motis-car-dropoff"))
+    );
+    assert_eq!(
+        (h2.0.as_deref(), h2.1.as_deref()),
+        (Some("hit"), Some("motis-car-dropoff"))
+    );
+    assert_eq!(strip_debug(&b1), strip_debug(&b2));
+    eprintln!(
+        "cache: failing car pair first request {t1:?} (miss), repeat {t2:?} (hit), bodies equal"
+    );
+    assert!(t2 < t1 / 10);
+
+    // A sample of ordinary pairs: second pass is all hits and byte-equal to the first.
+    let sample: Vec<String> = pairs(&f, "transit_ok")
+        .iter()
+        .map(|p| plan_url(&cnvg, p, ""))
+        .collect();
+    let first = all(sample.clone()).await;
+    let second = all(sample).await;
+    let hits = second
+        .iter()
+        .filter(|a| a.cache.as_deref() == Some("hit"))
+        .count();
+    for (a, b) in first.iter().zip(&second) {
+        assert_eq!(a.body, b.body);
+    }
+    eprintln!(
+        "cache: {hits} of {} transit pairs served from the cache on the second pass, identical to the first",
+        second.len()
+    );
+    assert_eq!(hits, second.len());
+
+    // New data version: same request, new manifest content: a miss again, then a hit.
+    std::fs::write(&manifest, "{\"bundle\":\"live-two\"}").unwrap();
+    let f2 = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&manifest)
+        .unwrap();
+    f2.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30))
+        .unwrap();
+    let (h3, b3, t3) = timed(url.clone()).await;
+    let (h4, _, t4) = timed(url).await;
+    assert_eq!(
+        h3.0.as_deref(),
+        Some("miss"),
+        "a new bundle invalidates the entry"
+    );
+    assert_eq!(h4.0.as_deref(), Some("hit"));
+    assert_eq!(strip_debug(&b3), strip_debug(&b1));
+    eprintln!(
+        "cache: after the manifest changed the same request took {t3:?} (miss), then {t4:?} (hit)"
     );
     std::fs::remove_dir_all(dir).ok();
 }

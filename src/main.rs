@@ -35,7 +35,14 @@ async fn main() {
         },
         cfg.timeout_secs
     );
-    let served = axum::serve(listener, app::router(cfg)).with_graceful_shutdown(shutdown());
+    let router = match app::try_router(cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("cnvg: {e}");
+            std::process::exit(2);
+        }
+    };
+    let served = axum::serve(listener, router).with_graceful_shutdown(shutdown());
     if let Err(e) = served.await {
         eprintln!("cnvg: {e}");
         std::process::exit(1);

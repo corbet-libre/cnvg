@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The HTTP service: routing, authentication, pass-through and fallback. Nothing from Google is kept.
 
+use crate::cache::{Cache, Entry};
 use crate::config::Config;
 use crate::google::{self, Outcome};
 use crate::query::{PlanKind, Query};
@@ -10,8 +11,9 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, he
 use axum::response::Response;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PLAN: &str = "/api/v6/plan";
 const GEOCODE: &str = "/api/v1/geocode";
@@ -55,6 +57,55 @@ impl Source {
 struct State {
     cfg: Config,
     http: reqwest::Client,
+    cache: Option<Cache>,
+    version: Option<Version>,
+}
+
+/// The data version: a hash of the bundle's manifest, re-read when the file changes. MOTIS answers are cached
+/// under it, so a new bundle makes every old entry unreachable (and prunes them).
+struct Version {
+    path: PathBuf,
+    seen: Mutex<Option<(SystemTime, String)>>,
+}
+
+/// FNV-1a 64 over the manifest bytes: stable across builds, no dependency.
+pub fn data_version(bytes: &[u8]) -> String {
+    let h = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{h:016x}")
+}
+
+impl Version {
+    async fn current(&self, cache: &Cache) -> Option<String> {
+        let mtime = tokio::fs::metadata(&self.path)
+            .await
+            .ok()?
+            .modified()
+            .ok()?;
+        if let Some((t, v)) = self.seen.lock().ok()?.as_ref()
+            && *t == mtime
+        {
+            return Some(v.clone());
+        }
+        let v = data_version(&tokio::fs::read(&self.path).await.ok()?);
+        let prev = self.seen.lock().ok()?.replace((mtime, v.clone()));
+        if prev.is_some_and(|(_, old)| old != v) {
+            let (c, keep) = (cache.clone(), v.clone());
+            let gone = tokio::task::spawn_blocking(move || c.prune(Some(&keep)))
+                .await
+                .unwrap_or(0);
+            eprintln!("cnvg: data version changed, pruned {gone} cached answers");
+        }
+        Some(v)
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// A MOTIS (or Google) answer: status, a few headers and the untouched body.
@@ -62,6 +113,8 @@ struct Upstream {
     status: StatusCode,
     headers: Vec<(HeaderName, HeaderValue)>,
     body: Vec<u8>,
+    /// `Some(true)` served from the cache, `Some(false)` the cache was consulted and missed, `None` no cache.
+    cached: Option<bool>,
 }
 
 /// Why a call to MOTIS failed.
@@ -82,17 +135,45 @@ const PASSED_HEADERS: [&str; 8] = [
     "access-control-allow-origin",
 ];
 
-/// Builds the router. Everything that is not one of our endpoints is a 404.
-pub fn router(cfg: Config) -> Router {
+/// Builds the router, or says why not (an unusable cache file). Everything that is not one of our endpoints is a 404.
+pub fn try_router(cfg: Config) -> Result<Router, String> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs))
         .build()
-        .expect("http client");
-    let state = Arc::new(State { cfg, http });
-    Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
-        let state = state.clone();
-        async move { handle(&state, method, uri, headers).await }
-    })
+        .map_err(|e| e.to_string())?;
+    let cache = cfg.cache_path.as_deref().map(Cache::open).transpose()?;
+    let version = cfg.manifest_path.clone().map(|path| Version {
+        path,
+        seen: Mutex::new(None),
+    });
+    if let Some(c) = &cache {
+        // Startup housekeeping: drop MOTIS answers of other data versions and expired Google answers.
+        let keep = version
+            .as_ref()
+            .and_then(|v| std::fs::read(&v.path).ok())
+            .map(|b| data_version(&b));
+        eprintln!(
+            "cnvg: cache pruned {} entries at startup",
+            c.prune(keep.as_deref())
+        );
+    }
+    let state = Arc::new(State {
+        cfg,
+        http,
+        cache,
+        version,
+    });
+    Ok(
+        Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let state = state.clone();
+            async move { handle(&state, method, uri, headers).await }
+        }),
+    )
+}
+
+/// Like [`try_router`], for callers that cannot continue without one.
+pub fn router(cfg: Config) -> Router {
+    try_router(cfg).expect("router")
 }
 
 async fn handle(st: &State, method: Method, uri: Uri, headers: HeaderMap) -> Response {
@@ -130,7 +211,7 @@ async fn handle(st: &State, method: Method, uri: Uri, headers: HeaderMap) -> Res
     } else {
         uri.query().map(str::to_string)
     };
-    let first = match fetch(st, path, forwarded.as_deref()).await {
+    let first = match fetch(st, path, &q, forwarded.as_deref()).await {
         Ok(u) => u,
         Err(Failure::Timeout) => return plain(StatusCode::GATEWAY_TIMEOUT, "motis timed out\n"),
         Err(Failure::Other) => return plain(StatusCode::BAD_GATEWAY, "motis unreachable\n"),
@@ -157,6 +238,7 @@ fn plain(status: StatusCode, msg: &'static str) -> Response {
 }
 
 fn respond(up: Upstream, source: Source) -> Response {
+    let cached = up.cached;
     let mut r = Response::new(Body::from(up.body));
     *r.status_mut() = up.status;
     for (k, v) in up.headers {
@@ -164,10 +246,76 @@ fn respond(up: Upstream, source: Source) -> Response {
     }
     r.headers_mut()
         .insert("cnvg-source", HeaderValue::from_static(source.as_str()));
+    if let Some(hit) = cached {
+        r.headers_mut().insert(
+            "cnvg-cache",
+            HeaderValue::from_static(if hit { "hit" } else { "miss" }),
+        );
+    }
     r
 }
 
-async fn fetch(st: &State, path: &str, query: Option<&str>) -> Result<Upstream, Failure> {
+/// Whether an answer to this request may be cached at all: a plan without `time` means "now", which changes.
+fn cacheable(path: &str, q: &Query) -> bool {
+    path != PLAN || q.get("time").is_some()
+}
+
+fn to_entry(up: &Upstream, expiry: u64) -> Entry {
+    Entry {
+        expiry,
+        headers: up
+            .headers
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+            .collect(),
+        body: up.body.clone(),
+    }
+}
+
+fn from_entry(e: Entry, cached: Option<bool>) -> Upstream {
+    let headers = e
+        .headers
+        .iter()
+        .filter_map(|(k, v)| {
+            Some((
+                HeaderName::from_bytes(k.as_bytes()).ok()?,
+                HeaderValue::from_str(v).ok()?,
+            ))
+        })
+        .collect();
+    Upstream {
+        status: StatusCode::OK,
+        headers,
+        body: e.body,
+        cached,
+    }
+}
+
+/// A MOTIS call, through the cache when there is one, the data version is known and the request is cacheable.
+/// Entries have no expiry: they die with the data version.
+async fn fetch(st: &State, path: &str, q: &Query, raw: Option<&str>) -> Result<Upstream, Failure> {
+    let (Some(cache), Some(ver)) = (&st.cache, &st.version) else {
+        return fetch_raw(st, path, raw).await;
+    };
+    let key = match ver.current(cache).await {
+        Some(v) if cacheable(path, q) => Some(format!("m|{v}|{}", q.cache_key(path))),
+        _ => None,
+    };
+    let Some(key) = key else {
+        return fetch_raw(st, path, raw).await;
+    };
+    if let Some(e) = cache.get(key.clone()).await {
+        return Ok(from_entry(e, Some(true)));
+    }
+    let mut up = fetch_raw(st, path, raw).await?;
+    up.cached = Some(false);
+    if up.status == StatusCode::OK {
+        cache.put(key, to_entry(&up, 0)).await;
+    }
+    Ok(up)
+}
+
+async fn fetch_raw(st: &State, path: &str, query: Option<&str>) -> Result<Upstream, Failure> {
     let mut url = format!("{}{}", st.cfg.motis_url, path);
     if let Some(q) = query {
         url.push('?');
@@ -197,6 +345,7 @@ async fn fetch(st: &State, path: &str, query: Option<&str>) -> Result<Upstream, 
         status,
         headers,
         body,
+        cached: None,
     })
 }
 
@@ -264,25 +413,64 @@ pub fn geocode_missed(body: &[u8]) -> bool {
     serde_json::from_slice::<Vec<IgnoredAny>>(body).is_ok_and(|v| v.is_empty())
 }
 
-fn google_upstream(body: Vec<u8>) -> Upstream {
-    // `no-store`: downstream caches must not keep Google content either.
-    Upstream {
-        status: StatusCode::OK,
-        headers: vec![
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            ),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        ],
-        body,
+/// The headers of a Google answer: JSON, and for downstream caches either `no-store` (when configured) or a
+/// `max-age` that cannot outlive the cached entry.
+fn google_headers(cfg: &Config, cache: bool, remaining: u64) -> Vec<(HeaderName, HeaderValue)> {
+    let mut h = vec![(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    )];
+    if cfg.google_no_store {
+        h.push((header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
+    } else if cache && let Ok(v) = HeaderValue::from_str(&format!("max-age={remaining}")) {
+        h.push((header::CACHE_CONTROL, v));
     }
+    h
 }
 
-/// Runs one Google call. The outcome class is logged (never a payload); nothing is stored.
-async fn google_call(call: impl std::future::Future<Output = Outcome>) -> Option<Upstream> {
+/// Runs one Google call, through the cache. The answer is keyed by the normalised request and lives for the
+/// configured TTL. The outcome class is logged (never a payload).
+async fn google_call(
+    st: &State,
+    path: &str,
+    q: &Query,
+    call: impl std::future::Future<Output = Outcome>,
+) -> Option<Upstream> {
+    let key = st
+        .cache
+        .as_ref()
+        .filter(|_| cacheable(path, q))
+        .map(|_| format!("g|{}", q.cache_key(path)));
+    if let (Some(c), Some(k)) = (&st.cache, &key)
+        && let Some(e) = c.get(k.clone()).await
+    {
+        let remaining = e.expiry.saturating_sub(now_secs());
+        return Some(Upstream {
+            status: StatusCode::OK,
+            headers: google_headers(&st.cfg, true, remaining),
+            body: e.body,
+            cached: Some(true),
+        });
+    }
     match call.await {
-        Outcome::Found(body) => Some(google_upstream(body)),
+        Outcome::Found(body) => {
+            let ttl = st.cfg.google_cache_ttl_secs;
+            if let (Some(c), Some(k)) = (&st.cache, key) {
+                let entry = Entry {
+                    expiry: now_secs() + ttl,
+                    headers: vec![],
+                    body: body.clone(),
+                };
+                c.put(k, entry).await;
+            }
+            let cached = st.cache.is_some().then_some(false);
+            Some(Upstream {
+                status: StatusCode::OK,
+                headers: google_headers(&st.cfg, st.cache.is_some(), ttl),
+                body,
+                cached,
+            })
+        }
         Outcome::Nothing => {
             eprintln!("cnvg: google found nothing");
             None
@@ -348,14 +536,14 @@ async fn plan_fallback(st: &State, q: &Query, first: Upstream) -> (Upstream, Sou
                 None => Outcome::Unavailable("key file unreadable"),
             }
         };
-        if let Some(up) = google_call(live).await {
+        if let Some(up) = google_call(st, PLAN, q, live).await {
             return (up, Source::Google);
         }
     }
     let Some((alt, source)) = degraded_plan(q) else {
         return (first, Source::Motis);
     };
-    match fetch(st, PLAN, Some(&alt.encode())).await {
+    match fetch(st, PLAN, &alt, Some(&alt.encode())).await {
         Ok(u) if u.status == StatusCode::OK && !plan_missed(&u.body, kind) => (u, source),
         _ => (first, Source::Motis),
     }
@@ -372,7 +560,7 @@ async fn geocode_fallback(st: &State, q: &Query, first: Upstream) -> (Upstream, 
                 None => Outcome::Unavailable("key file unreadable"),
             }
         };
-        if let Some(up) = google_call(live).await {
+        if let Some(up) = google_call(st, GEOCODE, q, live).await {
             return (up, Source::Google);
         }
     }

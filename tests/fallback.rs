@@ -149,6 +149,16 @@ async fn rig(google_key: Option<&str>, tokens: Option<&str>) -> Rig {
 }
 
 async fn rig_with(google_key: Option<&str>, tokens: Option<&str>, timeout_secs: u64) -> Rig {
+    rig_full(google_key, tokens, timeout_secs, |_, _| {}).await
+}
+
+/// Like `rig`, with a last look at the configuration (and the scratch directory) before cnvg starts.
+async fn rig_full(
+    google_key: Option<&str>,
+    tokens: Option<&str>,
+    timeout_secs: u64,
+    tweak: impl FnOnce(&mut Config, &std::path::Path),
+) -> Rig {
     static N: AtomicUsize = AtomicUsize::new(0);
     let counts = Arc::new(Counts::default());
     let motis = fake_motis(counts.clone()).await;
@@ -171,7 +181,8 @@ async fn rig_with(google_key: Option<&str>, tokens: Option<&str>, timeout_secs: 
         std::fs::write(dir.join("tokens"), t).unwrap();
         cfg.token_file = Some(dir.join("tokens"));
     }
-    let cnvg = serve(cnvg::app::router(cfg)).await;
+    tweak(&mut cfg, &dir);
+    let cnvg = serve(cnvg::app::router(cfg.clone())).await;
     Rig { cnvg, counts, dir }
 }
 
@@ -291,11 +302,14 @@ async fn the_miss_rule_follows_what_was_requested() {
 }
 
 #[tokio::test]
-async fn google_answers_first_and_nothing_is_cached_or_geometric() {
+async fn google_answers_first_and_without_a_cache_path_nothing_is_kept() {
     let r = rig(Some("ok"), None).await;
     let a = get(&format!("{}{CAR}", r.cnvg)).await;
     assert_eq!(a.source.as_deref(), Some("google"));
-    assert_eq!(a.headers.get("cache-control").unwrap(), "no-store");
+    assert!(
+        a.headers.get("cache-control").is_none(),
+        "no cache configured, nothing to say"
+    );
     let v: Value = serde_json::from_str(&a.body).unwrap();
     assert_eq!(
         (
@@ -312,7 +326,7 @@ async fn google_answers_first_and_nothing_is_cached_or_geometric() {
     assert_eq!(
         r.counts.google.load(SeqCst),
         2,
-        "no cache: Google's terms allow none of this content"
+        "no cache path configured: nothing is kept"
     );
 }
 
@@ -416,7 +430,6 @@ async fn geocode_fallback_only_for_finished_searches() {
         ),
         (Some("google:p1"), Some("PLACE"), Some("RANGE_INTERPOLATED"))
     );
-    assert_eq!(a.headers.get("cache-control").unwrap(), "no-store");
     assert_eq!(r.counts.google.load(SeqCst), 1);
     for key in [Some("quota"), Some("empty"), None] {
         let r = rig(key, None).await;
@@ -472,4 +485,206 @@ async fn a_motis_timeout_is_a_504() {
     let r = rig_with(None, None, 1).await;
     let a = get(&format!("{}/api/v1/reverse-geocode?place=slow", r.cnvg)).await;
     assert_eq!(a.status, 504);
+}
+
+fn with_cache(cfg: &mut Config, dir: &std::path::Path) {
+    cfg.cache_path = Some(dir.join("cache.redb"));
+    std::fs::write(dir.join("manifest.json"), "{\"bundle\":\"one\"}").unwrap();
+    cfg.manifest_path = Some(dir.join("manifest.json"));
+}
+
+fn bump_manifest(dir: &std::path::Path, content: &str) {
+    let p = dir.join("manifest.json");
+    std::fs::write(&p, content).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30))
+        .unwrap();
+}
+
+fn cache_flag(a: &Answer) -> Option<&str> {
+    a.headers.get("cnvg-cache").map(|v| v.to_str().unwrap())
+}
+
+#[tokio::test]
+async fn motis_answers_are_cached_per_data_version() {
+    let r = rig_full(None, None, 60, with_cache).await;
+    let url = format!("{}{TRANSIT}&ok=1", r.cnvg);
+    let a = get(&url).await;
+    assert_eq!(
+        (a.source.as_deref(), cache_flag(&a)),
+        (Some("motis"), Some("miss"))
+    );
+    assert_eq!(r.counts.motis.load(SeqCst), 1);
+    let b = get(&url).await;
+    assert_eq!(
+        (b.source.as_deref(), cache_flag(&b), b.body.as_str()),
+        (Some("motis"), Some("hit"), a.body.as_str())
+    );
+    assert_eq!(r.counts.motis.load(SeqCst), 1, "served from the cache");
+    // An equivalent request (parameters reordered, same instant in another offset) shares the entry.
+    let alt = format!(
+        "{}/api/v6/plan?ok=1&toPlace=47.1,8.1&time=2027-03-01T08%3A00%3A00%2B01%3A00&fromPlace=47.0,8.0",
+        r.cnvg
+    );
+    assert_eq!(cache_flag(&get(&alt).await), Some("hit"));
+    // A different request is a miss; a request without `time` ("now") is never cached.
+    assert_eq!(
+        cache_flag(&get(&format!("{}{TRANSIT}&ok=1&arriveBy=true", r.cnvg)).await),
+        Some("miss")
+    );
+    let now_url = format!(
+        "{}/api/v6/plan?fromPlace=47.0,8.0&toPlace=47.1,8.1&ok=1",
+        r.cnvg
+    );
+    assert_eq!(cache_flag(&get(&now_url).await), None);
+    assert_eq!(cache_flag(&get(&now_url).await), None);
+    // New data version: the old entry is unreachable, and pruned.
+    let before = r.counts.motis.load(SeqCst);
+    bump_manifest(&r.dir, "{\"bundle\":\"two\"}");
+    let c = get(&url).await;
+    assert_eq!(cache_flag(&c), Some("miss"));
+    assert_eq!(r.counts.motis.load(SeqCst), before + 1);
+    assert_eq!(
+        cache_flag(&get(&url).await),
+        Some("hit"),
+        "cached again under the new version"
+    );
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn the_cache_file_is_read_at_startup_and_stale_versions_are_pruned() {
+    // Prepare a cache file the way a previous run would have left it, then start cnvg on it.
+    let r = rig_full(None, None, 60, |cfg, dir| {
+        with_cache(cfg, dir);
+        let ver = cnvg::app::data_version(b"{\"bundle\":\"one\"}");
+        let key = cnvg::query::Query::parse(Some("text=known")).cache_key("/api/v1/geocode");
+        let c = cnvg::cache::Cache::open(&dir.join("cache.redb")).unwrap();
+        let e = |body: &str| cnvg::cache::Entry {
+            expiry: 0,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: body.as_bytes().to_vec(),
+        };
+        // The store's API is async; drive it on a thread of its own, away from the test's runtime.
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                c.put(format!("m|{ver}|{key}"), e("[{\"id\":\"from-disk\"}]"))
+                    .await;
+                c.put(format!("m|oldversion|{key}"), e("[]")).await;
+            });
+        })
+        .join()
+        .unwrap();
+    })
+    .await;
+    let a = get(&format!("{}/api/v1/geocode?text=known", r.cnvg)).await;
+    assert_eq!(
+        (cache_flag(&a), a.body.as_str()),
+        (Some("hit"), "[{\"id\":\"from-disk\"}]")
+    );
+    assert_eq!(
+        r.counts.motis.load(SeqCst),
+        0,
+        "answered from the file, MOTIS never asked"
+    );
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn google_answers_are_cached_for_the_configured_ttl() {
+    let r = rig_full(Some("ok"), Some("t\n"), 60, |cfg, dir| {
+        with_cache(cfg, dir);
+        cfg.google_cache_ttl_secs = 3600;
+    })
+    .await;
+    let url = format!("{}{CAR}", r.cnvg);
+    let a = get_with(&url, Some("Bearer t")).await;
+    assert_eq!(
+        (a.source.as_deref(), cache_flag(&a)),
+        (Some("google"), Some("miss"))
+    );
+    assert_eq!(a.headers.get("cache-control").unwrap(), "max-age=3600");
+    assert_eq!(r.counts.google.load(SeqCst), 1);
+    let b = get_with(&url, Some("Bearer t")).await;
+    assert_eq!(
+        (b.source.as_deref(), cache_flag(&b), b.body.as_str()),
+        (Some("google"), Some("hit"), a.body.as_str())
+    );
+    assert_eq!(r.counts.google.load(SeqCst), 1, "no second Google call");
+    let cc = b
+        .headers
+        .get("cache-control")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("max-age=")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(
+        cc <= 3600 && cc > 3500,
+        "downstream caches cannot outlive the entry: {cc}"
+    );
+    // A different order of directModes is a different request (the first mode decides the answer).
+    let other = format!(
+        "{}/api/v6/plan?fromPlace=47.0,8.0&toPlace=47.1,8.1&transitModes=&directModes=CAR,CAR_PARKING&time=2027-03-01T07:00:00Z",
+        r.cnvg
+    );
+    let swapped = other.replace("CAR,CAR_PARKING", "CAR_PARKING,CAR");
+    get_with(&other, Some("Bearer t")).await;
+    get_with(&swapped, Some("Bearer t")).await;
+    assert_eq!(r.counts.google.load(SeqCst), 3);
+    // Requests without a time are never cached, refusals are never cached.
+    let now_url = format!(
+        "{}/api/v6/plan?fromPlace=47.0,8.0&toPlace=47.1,8.1&transitModes=&directModes=CAR",
+        r.cnvg
+    );
+    get_with(&now_url, Some("Bearer t")).await;
+    get_with(&now_url, Some("Bearer t")).await;
+    assert_eq!(r.counts.google.load(SeqCst), 5);
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn google_cache_entries_expire_and_no_store_follows_config() {
+    let r = rig_full(Some("ok"), Some("t\n"), 60, |cfg, dir| {
+        with_cache(cfg, dir);
+        cfg.google_cache_ttl_secs = 1;
+        cfg.google_no_store = true;
+    })
+    .await;
+    let url = format!("{}{CAR}", r.cnvg);
+    let a = get_with(&url, Some("Bearer t")).await;
+    assert_eq!(a.headers.get("cache-control").unwrap(), "no-store");
+    assert_eq!(
+        cache_flag(&get_with(&url, Some("Bearer t")).await),
+        Some("hit")
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let c = get_with(&url, Some("Bearer t")).await;
+    assert_eq!(cache_flag(&c), Some("miss"), "expired");
+    assert_eq!(r.counts.google.load(SeqCst), 2);
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[tokio::test]
+async fn without_a_manifest_motis_answers_are_not_cached_but_google_ones_are() {
+    let r = rig_full(Some("ok"), Some("t\n"), 60, |cfg, dir| {
+        cfg.cache_path = Some(dir.join("cache.redb"));
+    })
+    .await;
+    let g = format!("{}/api/v1/geocode?text=known", r.cnvg);
+    assert_eq!(cache_flag(&get_with(&g, Some("Bearer t")).await), None);
+    assert_eq!(cache_flag(&get_with(&g, Some("Bearer t")).await), None);
+    let car = format!("{}{CAR}", r.cnvg);
+    get_with(&car, Some("Bearer t")).await;
+    assert_eq!(
+        cache_flag(&get_with(&car, Some("Bearer t")).await),
+        Some("hit")
+    );
+    let _ = std::fs::remove_dir_all(&r.dir);
 }

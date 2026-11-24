@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The Google fallback: request building, calls, and translation of Google's answers into MOTIS's shapes.
 //!
-//! Google's terms (see the README, "Google terms") shape this file:
-//!
-//! - nothing is cached or stored: every answer is built for one request and dropped;
-//! - no geometry is returned (Google content must not be used with a non-Google map);
-//! - every Google item is marked `"source": "google"`;
-//! - Google is only asked for requests it can honour completely.
+//! Google answers are built for one request and cached by the caller (`app.rs`) under the configured TTL. They
+//! carry no geometry, every Google item is marked `"source": "google"`, and Google is only asked for requests it
+//! can honour completely.
 
 use crate::config::Config;
 use crate::query::{PlanKind, Query, parse_coord};
@@ -223,7 +220,7 @@ pub fn routes_body(req: &PlanReq, now: i64) -> (Value, i64) {
     (body, delta)
 }
 
-// No polylines are requested: Google geometry must not end up on a non-Google map.
+// No polylines are requested: Google answers carry no geometry.
 const FIELD_MASK: &str = "routes.duration,routes.distanceMeters,routes.legs.steps.travelMode,routes.legs.steps.staticDuration,routes.legs.steps.distanceMeters,routes.legs.steps.startLocation,routes.legs.steps.endLocation,routes.legs.steps.transitDetails";
 
 fn secs(v: &Value) -> Option<f64> {
@@ -976,7 +973,7 @@ mod tests {
         );
         assert_eq!(
             legs[0]["legGeometry"]["length"], 0,
-            "Google geometry never leaves cnvg"
+            "no Google geometry"
         );
         assert_eq!(legs[0]["from"]["name"], "START");
         assert_eq!(v["requestParameters"]["directModes"], "CAR");

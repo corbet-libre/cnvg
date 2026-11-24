@@ -677,7 +677,20 @@ async fn plan_fallback(st: &State, q: &Query, qm: &Query, first: Upstream) -> (U
     };
     match fetch(st, PLAN, &alt, Some(&alt.encode())).await {
         Ok(u) if u.status == StatusCode::OK && !plan_missed(&u.body, kind) => (u, source),
-        _ => (first, Source::Motis),
+        Ok(_) => (first, Source::Motis),
+        Err(f) => {
+            // The caller gets MOTIS's original answer; the operator can see that the variant itself failed.
+            eprintln!(
+                "cnvg: {} variant failed: {}",
+                source.as_str(),
+                if matches!(f, Failure::Timeout) {
+                    "timeout"
+                } else {
+                    "unreachable"
+                }
+            );
+            (first, Source::Motis)
+        }
     }
 }
 

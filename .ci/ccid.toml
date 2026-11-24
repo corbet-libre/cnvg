@@ -1,0 +1,26 @@
+schema = 1
+project = "cnvg"
+
+[checks.rust]
+kind = "cargo"
+actions = ["fmt", "test", "clippy"]
+all_features = true
+toolchain = "system"
+
+[checks.advisories]
+kind = "commands"
+commands = [["cargo", "deny", "--locked", "check", "advisories", "licenses"]]
+
+[render]
+render_schema = 2
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+events = ["push", "manual"]
+checks = ["rust", "advisories"]
+workflow = "ci"
+command = ["bash", ".ci/run-cached.sh"]
+
+[security]
+dependencies = "cargo-deny"

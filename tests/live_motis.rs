@@ -1,0 +1,246 @@
+//! Pass-through equality and the degraded fallbacks against a real MOTIS.
+//!
+//! Skipped unless `CNVG_LIVE_MOTIS` names a MOTIS base URL (see README, "Testing against MOTIS").
+//! The sample is in `tests/fixtures/live.json`: pairs and addresses from the Swiss/Liechtenstein bench.
+//! No Google is involved: the fake Google below only ever refuses.
+
+use axum::Router;
+use serde_json::Value;
+
+type Pair = [[f64; 2]; 2];
+
+async fn serve(app: Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn pl(p: &[f64; 2]) -> String {
+    format!("{},{}", p[0], p[1])
+}
+
+fn fixture() -> Value {
+    serde_json::from_str(include_str!("fixtures/live.json")).unwrap()
+}
+
+fn pairs(f: &Value, k: &str) -> Vec<Pair> {
+    serde_json::from_value(f[k].clone()).unwrap()
+}
+
+struct Answer {
+    status: u16,
+    source: Option<String>,
+    body: Vec<u8>,
+}
+
+async fn get(url: String) -> Answer {
+    let r = reqwest::get(url).await.unwrap();
+    Answer {
+        status: r.status().as_u16(),
+        source: r
+            .headers()
+            .get("cnvg-source")
+            .map(|v| v.to_str().unwrap().to_string()),
+        body: r.bytes().await.unwrap().to_vec(),
+    }
+}
+
+/// Runs the URLs concurrently, in order of the input.
+async fn all(urls: Vec<String>) -> Vec<Answer> {
+    all_n(urls, usize::MAX).await
+}
+
+/// Like `all`, at most `n` at a time. MOTIS needs this for failing queries: they search exhaustively, and
+/// 18 of them at once exceeded a 4 GiB cgroup (OOM kill of the MOTIS process).
+async fn all_n(urls: Vec<String>, n: usize) -> Vec<Answer> {
+    let mut out = Vec::new();
+    for chunk in urls.chunks(n.max(1)) {
+        let hs: Vec<_> = chunk
+            .iter()
+            .cloned()
+            .map(|u| tokio::spawn(get(u)))
+            .collect();
+        for h in hs {
+            out.push(h.await.unwrap());
+        }
+    }
+    out
+}
+
+fn strip_debug(b: &[u8]) -> Value {
+    let mut v: Value = serde_json::from_slice(b).unwrap();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("debugOutput");
+    }
+    v
+}
+
+const T: &str = "time=2026-12-01T07:00:00Z";
+
+fn plan_url(base: &str, p: &Pair, extra: &str) -> String {
+    format!(
+        "{base}/api/v6/plan?fromPlace={}&toPlace={}&{T}{extra}",
+        pl(&p[0]),
+        pl(&p[1])
+    )
+}
+
+#[tokio::test]
+async fn live() {
+    let Ok(motis) = std::env::var("CNVG_LIVE_MOTIS") else {
+        eprintln!("CNVG_LIVE_MOTIS not set: skipping the live MOTIS test");
+        return;
+    };
+    let f = fixture();
+    // The fake Google refuses everything (quota): the degraded MOTIS variants must answer.
+    let refuse = serve(
+        Router::new().fallback(|| async { (axum::http::StatusCode::TOO_MANY_REQUESTS, "quota") }),
+    )
+    .await;
+    let dir = std::env::temp_dir().join(format!("cnvg-live-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("key"), "refused\n").unwrap();
+    let mut cfg = cnvg::config::Config::new(&motis);
+    cfg.google_key_file = Some(dir.join("key"));
+    cfg.google_routes_url = refuse.clone();
+    cfg.google_geocode_url = refuse;
+    let cnvg = serve(cnvg::app::router(cfg)).await;
+
+    // 1. Pass-through equality: hits come back as MOTIS answers them (the timing debug counters aside).
+    let mut cases: Vec<(String, String)> = Vec::new(); // (cnvg url, motis url)
+    for p in pairs(&f, "transit_ok") {
+        cases.push((plan_url(&cnvg, &p, ""), plan_url(&motis, &p, "")));
+    }
+    for (k, mode) in [("car_ok", "CAR"), ("bike_ok", "BIKE")] {
+        for p in pairs(&f, k) {
+            let e = format!("&transitModes=&directModes={mode}&maxDirectTime=172800");
+            cases.push((plan_url(&cnvg, &p, &e), plan_url(&motis, &p, &e)));
+        }
+    }
+    let mut geocodes = Vec::new();
+    for a in f["addresses"].as_array().unwrap() {
+        for k in ["q", "prefix"] {
+            let t: String =
+                form_urlencoded::byte_serialize(a[k].as_str().unwrap().as_bytes()).collect();
+            geocodes.push(format!("/api/v1/geocode?text={t}"));
+        }
+    }
+    let mut equal = 0;
+    let mut not_motis = Vec::new();
+    let via: Vec<String> = cases.iter().map(|c| c.0.clone()).collect();
+    let direct: Vec<String> = cases.iter().map(|c| c.1.clone()).collect();
+    let (a, b) = (all(via).await, all(direct).await);
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(x.status, y.status, "plan case {i}");
+        assert_eq!(strip_debug(&x.body), strip_debug(&y.body), "plan case {i}");
+        if x.source.as_deref() != Some("motis") {
+            not_motis.push((i, x.source.clone()));
+        }
+        equal += 1;
+    }
+    let (a, b) = (
+        all(geocodes.iter().map(|g| format!("{cnvg}{g}")).collect()).await,
+        all(geocodes.iter().map(|g| format!("{motis}{g}")).collect()).await,
+    );
+    let mut gequal = 0;
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(x.body, y.body, "geocode case {i}: bytes differ");
+        assert_eq!(x.source.as_deref(), Some("motis"), "geocode case {i}");
+        gequal += 1;
+    }
+    eprintln!(
+        "pass-through: {equal} plan answers equal ({} of them reached a fallback instead of source motis), {gequal} geocode answers byte-equal",
+        not_motis.len()
+    );
+    // The sampled pairs route on MOTIS today, so none should have needed a fallback.
+    assert!(not_motis.is_empty(), "unexpected fallbacks: {not_motis:?}");
+
+    // 2. CAR_DROPOFF on the known failing car pairs. The control request shows MOTIS alone finds nothing.
+    let fail = pairs(&f, "car_fail");
+    let ctl = all_n(
+        fail.iter()
+            .map(|p| {
+                plan_url(
+                    &motis,
+                    p,
+                    "&transitModes=&directModes=CAR&maxDirectTime=172800",
+                )
+            })
+            .collect(),
+        2,
+    )
+    .await;
+    let got = all_n(
+        fail.iter()
+            .map(|p| {
+                plan_url(
+                    &cnvg,
+                    p,
+                    "&transitModes=&directModes=CAR&maxDirectTime=172800",
+                )
+            })
+            .collect(),
+        2,
+    )
+    .await;
+    let mut dropoff = 0;
+    for (i, (c, g)) in ctl.iter().zip(&got).enumerate() {
+        let cv: Value = serde_json::from_slice(&c.body).unwrap();
+        assert!(
+            cv["direct"].as_array().unwrap().is_empty(),
+            "control {i} routes now; fixture is stale"
+        );
+        assert_eq!(
+            g.source.as_deref(),
+            Some("motis-car-dropoff"),
+            "car fail {i}"
+        );
+        let gv: Value = serde_json::from_slice(&g.body).unwrap();
+        let modes: Vec<&str> = gv["direct"][0]["legs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["mode"].as_str().unwrap())
+            .collect();
+        assert!(modes.contains(&"CAR"), "car fail {i}: {modes:?}");
+        dropoff += 1;
+    }
+    eprintln!(
+        "car fallback: {dropoff} of {} known failing pairs answered with source motis-car-dropoff",
+        fail.len()
+    );
+
+    // 3. Bike access and egress on the known failing transit pairs.
+    let fail = pairs(&f, "transit_fail");
+    let ctl = all_n(fail.iter().map(|p| plan_url(&motis, p, "")).collect(), 2).await;
+    let got = all_n(fail.iter().map(|p| plan_url(&cnvg, p, "")).collect(), 2).await;
+    let mut bike = 0;
+    for (i, (c, g)) in ctl.iter().zip(&got).enumerate() {
+        let cv: Value = serde_json::from_slice(&c.body).unwrap();
+        assert!(
+            cv["itineraries"].as_array().unwrap().is_empty(),
+            "control {i} routes now; fixture is stale"
+        );
+        assert_eq!(
+            g.source.as_deref(),
+            Some("motis-bike-access"),
+            "transit fail {i}"
+        );
+        let gv: Value = serde_json::from_slice(&g.body).unwrap();
+        assert!(!gv["itineraries"].as_array().unwrap().is_empty());
+        bike += 1;
+    }
+    eprintln!(
+        "transit fallback: {bike} of {} known failing pairs answered with source motis-bike-access",
+        fail.len()
+    );
+
+    // 4. A geocode with no hit stays MOTIS's empty answer when Google refuses (and there is no degraded variant).
+    let g = get(format!("{cnvg}/api/v1/geocode?text=zzzzqqq%20xxyy%20wwvv")).await;
+    assert_eq!(
+        (g.status, g.source.as_deref(), g.body.as_slice()),
+        (200, Some("motis"), b"[]".as_slice())
+    );
+    std::fs::remove_dir_all(dir).ok();
+}

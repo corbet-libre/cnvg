@@ -20,7 +20,8 @@ The request and response shapes are MOTIS v2.11.4's (OpenAPI `v6` plan). Only `G
 Requests go to the configured MOTIS with their raw query string; status, body and the headers `Content-Type`,
 `Cache-Control`, `ETag`, `Last-Modified`, `Expires`, `Vary`, `Content-Language` and `Access-Control-Allow-Origin` come
 back unchanged. Every proxied answer carries `cnvg-source: motis | google | motis-car-dropoff | motis-bike-access`, and, when the
-cache was consulted, `cnvg-cache: hit | miss`.
+cache was consulted, `cnvg-cache: hit | miss`, and, when the request time was moved into the bundle's timetable window,
+`cnvg-time-shift: +14d` (the shift applied to the request).
 A MOTIS timeout answers 504, an unreachable MOTIS 502.
 
 ## The miss rule
@@ -46,7 +47,8 @@ On a miss, in this order:
    `arriveBy`, `language`, `directModes` naming exactly one of car, bike, walk (street-only) or walk (transit),
    `transitModes` empty or `TRANSIT`, `maxTravelTime<=1`, access modes `WALK`, `pedestrianProfile=FOOT`, and a few
    harmless output switches. A wheelchair profile, a transit-mode subset, transfers, `via`, paging, search window,
-   travel-time limits and any unknown parameter keep Google out, so Google never silently drops a constraint and a
+   travel-time limits and any unknown parameter keep Google out (`maxDirectTime` is honoured after the fact: a street
+   route longer than it counts as no route; fewer itineraries than `numItineraries` are accepted), so Google never silently drops a constraint and a
    caller cannot invent parameters to cause Google calls.
 2. **MOTIS's degraded variant**, when Google is skipped, refuses (quota, 403), fails, or finds nothing:
    `CAR` becomes `CAR_DROPOFF` (`motis-car-dropoff`); a transit request gets `preTransitModes=BIKE`,
@@ -81,16 +83,29 @@ matches), with these differences:
   time is set to the requested arrival. `TRAFFIC_AWARE` bills a higher Routes SKU; typical times at the given
   departure need it.
 
+## Timetable window
+
+A bundle only has timetable data for a window of days, with possible gap days. From the bundle manifest
+(`timetable_window.first_day`, `last_day`, `gap_days`; found at `<bundle>/manifest.json` of the serving file, or
+`CNVG_MANIFEST_PATH`) cnvg knows which days MOTIS can answer. A **transit** plan whose Swiss local date is outside
+the window or on a gap day is asked for the same weekday and Swiss clock time inside it (whole weeks, nearest first;
+before the window forward, after it backward, on a gap day the earlier week first), and every time in the answer is
+moved back. The response says so with `cnvg-time-shift: <±N>d`. Street-only requests, requests with a `pageCursor`
+and a missing or unreadable window are never shifted. The cache key is the question actually asked of MOTIS, so
+shifted requests share entries.
+
 ## Cache
 
 One persistent cache serves all answers: an embedded pure-Rust store (redb) in a single file at `CNVG_CACHE_PATH`.
 Without that path nothing is cached. Only `200` answers are stored, and a plan request without `time` (it means
 "now") is never cached. There is no size cap.
 
-- **MOTIS answers** are keyed by the normalised request plus the **data version**, a hash of the bundle's manifest
-  (`CNVG_MANIFEST_PATH`, re-read when the file changes). They have no expiry: when the bundle changes the old
-  entries become unreachable and are pruned (at startup and when a change is noticed). Without a manifest path
-  MOTIS answers are not cached, because their version is unknown. The degraded variants are MOTIS calls and are
+- **MOTIS answers** are keyed by the normalised request plus the **data version that MOTIS really serves**: the
+  `data_version` in the file `nixgeo-serve` writes once MOTIS answers (`CNVG_SERVING_PATH`:
+  `{"data_version", "bundle", "started_at"}`), re-read when the file changes. They have no expiry: when the version
+  changes the old entries become unreachable and are pruned (at startup and in the background when a change is
+  noticed). Without a serving file, or while it is unreadable, MOTIS answers are not cached (the version is unknown)
+  and none is deleted. The degraded variants are MOTIS calls and are
   cached like any other, so an expensive failing search is paid once per data version.
 - **Google answers** are keyed by the normalised request and live for `CNVG_GOOGLE_CACHE_TTL` (default 30 days).
   Operators set the TTL and comply with their provider's terms. Refusals and "found nothing" are not cached.
@@ -98,9 +113,18 @@ Without that path nothing is cached. Only `200` answers are stored, and a plan r
   whitespace; the three mode sets (`transitModes`, `preTransitModes`, `postTransitModes`) sorted; every other list
   keeps its order (the first mode or language decides the answer, and `one-to-many` answers follow `many`);
   coordinates are exact because answers echo them; `cnvgFinal` is not part of the question.
-- **Headers:** a cached MOTIS answer replays the headers it was stored with. Google answers carry
-  `Cache-Control: max-age=<remaining TTL>` so a downstream cache cannot keep them longer than the entry lives, or
-  `no-store` when `CNVG_GOOGLE_NO_STORE=true`. Without a cache path there is no `Cache-Control` of ours.
+- **Headers:** a cached MOTIS answer replays the headers it was stored with, except `Cache-Control`, `ETag`,
+  `Last-Modified` and `Expires`, which described the moment of storage. A Google answer that
+  is stored carries `Cache-Control: max-age=<remaining TTL>`, so a downstream cache cannot keep it longer than the
+  entry lives; one that is not stored (no cache path, or a plan without `time`) says nothing about freshness; with
+  `CNVG_GOOGLE_NO_STORE=true` every Google answer says `no-store`.
+- **Single-flight:** identical requests in flight (same normalised request, MOTIS or Google, cached or not) share
+  one upstream call and the followers get the leader's answer. This is deduplication, not a limit, and nothing is
+  kept after the call ends.
+- **Startup:** a cache file that cannot be opened (corrupt, unwritable path, or held open by another instance, as
+  during a rolling restart where the old instance is still up) stops cnvg at startup with an error and exit status
+  2; remove or repair the file, or stop the other instance. A cache path without a serving file caches Google
+  answers only.
 - redb keeps its own page cache in memory; its default is its own bound, and cnvg sets nothing.
 
 ## Attribution (`/attribution`)
@@ -129,7 +153,8 @@ closed: a variable that is set but empty is an error, and authentication must be
 | `CNVG_AUTH` | only `off`: the explicit opt-out when there is no token file (not allowed with a Google key) |
 | `CNVG_GOOGLE_KEY_FILE` | file holding the Google API key; unset disables Google; needs `CNVG_TOKEN_FILE` |
 | `CNVG_CACHE_PATH` | file of the persistent cache; unset disables caching |
-| `CNVG_MANIFEST_PATH` | the data bundle's manifest, identifies the data version; needs `CNVG_CACHE_PATH`; unset means MOTIS answers are not cached |
+| `CNVG_SERVING_PATH` | the file `nixgeo-serve` writes once MOTIS answers; its `data_version` keys cached MOTIS answers; needs `CNVG_CACHE_PATH`; unset means MOTIS answers are not cached |
+| `CNVG_MANIFEST_PATH` | the bundle manifest to read the timetable window from; default `<bundle>/manifest.json` of the serving file; without a window nothing is shifted |
 | `CNVG_GOOGLE_CACHE_TTL` | lifetime of a cached Google answer: seconds or `30d`, `12h`, `90m`, `3600s`; default 30 days |
 | `CNVG_GOOGLE_NO_STORE` | `true` adds `Cache-Control: no-store` to Google answers; default `false` |
 | `CNVG_TIMEOUT_SECS` | timeout for every call to MOTIS and Google, default **60 (PROVISIONAL, awaiting Yves's approval)**; MOTIS's own routing timeout is 90 s |
@@ -160,7 +185,7 @@ CNVG_LIVE_MOTIS=http://127.0.0.1:8080 cargo test --test live_motis -- --nocaptur
 
 It proves pass-through equality on a sample of pairs and addresses and that the `CAR_DROPOFF` and bike-access
 fallbacks fire on known failing pairs (`tests/fixtures/live.json`), and, in `live_cache`, that a repeat is served
-from the cache and a changed manifest invalidates it. Failing queries search exhaustively; many at once
+from the cache and a changed data version invalidates it, and that a time outside the window is shifted in. Failing queries search exhaustively; many at once
 can exceed a 4 GiB limit, which is why the test runs them two at a time.
 
 ## Contributing

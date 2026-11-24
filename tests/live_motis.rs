@@ -254,8 +254,8 @@ async fn live() {
     std::fs::remove_dir_all(dir).ok();
 }
 
-/// The persistent cache against a real MOTIS: a repeat is served from the file, a new data version
-/// (a changed manifest) invalidates it.
+/// The persistent cache against a real MOTIS: a repeat is served from the file, a new data version (the
+/// serving file `nixgeo-serve` writes) invalidates it, and a time outside the bundle's window is shifted in.
 #[tokio::test]
 async fn live_cache() {
     let Ok(motis) = std::env::var("CNVG_LIVE_MOTIS") else {
@@ -265,17 +265,28 @@ async fn live_cache() {
     let f = fixture();
     let dir = std::env::temp_dir().join(format!("cnvg-live-cache-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let manifest = dir.join("manifest.json");
-    std::fs::write(&manifest, "{\"bundle\":\"live-one\"}").unwrap();
+    let serving = dir.join("serving.json");
+    let write_serving = |version: &str| {
+        let body = serde_json::json!({"data_version": version, "bundle": dir, "started_at": "2026-12-01T00:00:00Z"});
+        std::fs::write(&serving, body.to_string()).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&serving)
+            .unwrap();
+        f.set_modified(
+            std::time::SystemTime::now()
+                + std::time::Duration::from_secs(60 * u64::from(version.len() as u32)),
+        )
+        .unwrap();
+    };
+    write_serving("live-1");
+    // The bench bundle's window: 2026-11-30 for 7 days.
+    let manifest = serde_json::json!({"timetable_window": {"first_day": "2026-11-30", "num_days": 7, "last_day": "2026-12-06", "gap_days": []}});
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
     let mut cfg = cnvg::config::Config::new(&motis);
     cfg.cache_path = Some(dir.join("cache.redb"));
-    cfg.manifest_path = Some(manifest.clone());
+    cfg.serving_path = Some(serving.clone());
     let cnvg = serve(cnvg::app::router(cfg)).await;
-    let flag = |a: &reqwest::Response| {
-        a.headers()
-            .get("cnvg-cache")
-            .map(|v| v.to_str().unwrap().to_string())
-    };
     let timed = |u: String| async move {
         let t = std::time::Instant::now();
         let r = reqwest::get(u).await.unwrap();
@@ -286,10 +297,12 @@ async fn live_cache() {
             r.headers()
                 .get("cnvg-source")
                 .map(|v| v.to_str().unwrap().to_string()),
+            r.headers()
+                .get("cnvg-time-shift")
+                .map(|v| v.to_str().unwrap().to_string()),
         );
         (hdr, r.bytes().await.unwrap().to_vec(), t.elapsed())
     };
-    let _ = flag;
 
     // A failing car pair is the expensive case (an exhaustive search, then CAR_DROPOFF).
     let p = pairs(&f, "car_fail")[0];
@@ -334,25 +347,51 @@ async fn live_cache() {
     );
     assert_eq!(hits, second.len());
 
-    // New data version: same request, new manifest content: a miss again, then a hit.
-    std::fs::write(&manifest, "{\"bundle\":\"live-two\"}").unwrap();
-    let f2 = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&manifest)
-        .unwrap();
-    f2.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30))
-        .unwrap();
+    // New data version in the serving file: the same request is a miss again, then a hit.
+    write_serving("live-two-version");
     let (h3, b3, t3) = timed(url.clone()).await;
     let (h4, _, t4) = timed(url).await;
     assert_eq!(
         h3.0.as_deref(),
         Some("miss"),
-        "a new bundle invalidates the entry"
+        "a new data version invalidates the entry"
     );
     assert_eq!(h4.0.as_deref(), Some("hit"));
     assert_eq!(strip_debug(&b3), strip_debug(&b1));
     eprintln!(
-        "cache: after the manifest changed the same request took {t3:?} (miss), then {t4:?} (hit)"
+        "cache: after the data version changed the same request took {t3:?} (miss), then {t4:?} (hit)"
+    );
+
+    // A time outside the window (2026-12-15, two weeks after the bundle's Tuesday 2026-12-01) is shifted in.
+    let tp = pairs(&f, "transit_ok")[0];
+    let at = |base: &str, day: &str| plan_url(base, &tp, "").replace("2026-12-01", day);
+    let control = get(at(&motis, "2026-12-15")).await;
+    let (h5, b5, _) = timed(at(&cnvg, "2026-12-15")).await;
+    let shifted: Value = serde_json::from_slice(&b5).unwrap();
+    let inside: Value = serde_json::from_slice(&get(at(&motis, "2026-12-01")).await.body).unwrap();
+    assert_eq!(
+        control.status, 400,
+        "MOTIS alone refuses 2026-12-15: outside its loaded timetable window"
+    );
+    assert_eq!(h5.2.as_deref(), Some("-14d"));
+    assert!(!shifted["itineraries"].as_array().unwrap().is_empty());
+    assert_eq!(
+        shifted["itineraries"][0]["startTime"]
+            .as_str()
+            .unwrap()
+            .replace("2026-12-15", "2026-12-01"),
+        inside["itineraries"][0]["startTime"].as_str().unwrap()
+    );
+    assert!(
+        shifted["itineraries"][0]["startTime"]
+            .as_str()
+            .unwrap()
+            .starts_with("2026-12-15"),
+        "answered in the caller's own day"
+    );
+    eprintln!(
+        "window: 2026-12-15 shifted {}, itinerary answered in the caller's day, MOTIS alone answers 400",
+        h5.2.unwrap()
     );
     std::fs::remove_dir_all(dir).ok();
 }

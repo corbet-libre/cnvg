@@ -67,6 +67,8 @@ pub struct PlanReq {
     pub arrive_by: bool,
     /// The Google mode.
     pub mode: GMode,
+    /// `maxDirectTime` in seconds: a street answer longer than this is no answer.
+    pub max_direct: Option<i64>,
     /// Google `languageCode`, from the first `language` entry.
     pub language: Option<String>,
     /// The original parameters, echoed as `requestParameters`.
@@ -175,6 +177,7 @@ pub fn plan_request(q: &Query, now: i64) -> Option<PlanReq> {
         time,
         arrive_by: q.get("arriveBy").is_some_and(|v| v == "true"),
         mode,
+        max_direct: q.get("maxDirectTime").and_then(|v| v.trim().parse().ok()),
         language: q.list("language").and_then(|l| l.into_iter().next()),
         params: q.pairs().to_vec(),
     })
@@ -736,7 +739,20 @@ pub async fn plan(http: &reqwest::Client, cfg: &Config, key: &str, req: &PlanReq
         .and_then(Value::as_array)
         .and_then(|r| r.first())
     {
-        Some(route) => Outcome::Found(translate_plan(route, req, delta).to_string().into_bytes()),
+        Some(route) => {
+            let plan = translate_plan(route, req, delta);
+            // `maxDirectTime` is a limit Google does not take: a street route longer than it is no route.
+            let too_long = req.mode != GMode::Transit
+                && req
+                    .max_direct
+                    .zip(plan.pointer("/direct/0/duration").and_then(Value::as_i64))
+                    .is_some_and(|(max, d)| d > max);
+            if too_long {
+                Outcome::Nothing
+            } else {
+                Outcome::Found(plan.to_string().into_bytes())
+            }
+        }
         None => Outcome::Nothing,
     }
 }
@@ -904,6 +920,7 @@ mod tests {
             time: t,
             arrive_by: false,
             mode: GMode::Drive,
+            max_direct: None,
             language: None,
             params: vec![],
         };

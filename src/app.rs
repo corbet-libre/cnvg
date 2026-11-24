@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
-//! The HTTP service: routing, authentication, pass-through and fallback. Nothing from Google is kept.
+//! The HTTP service: routing, authentication, pass-through, fallback, the cache and single-flight.
 
 use crate::cache::{Cache, Entry};
 use crate::config::Config;
 use crate::google::{self, Outcome};
 use crate::query::{PlanKind, Query};
+use crate::window::{self, Window};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::Response;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use std::path::PathBuf;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::sync::OnceCell;
 
 const PLAN: &str = "/api/v6/plan";
 const GEOCODE: &str = "/api/v1/geocode";
@@ -27,7 +34,7 @@ pub const ATTRIBUTION_JSON: &str = r#"{"notices":[
 {"id":"osm","applies":"always","text":"© OpenStreetMap contributors","licence":"ODbL 1.0","url":"https://www.openstreetmap.org/copyright"},
 {"id":"swisstopo","applies":"always","text":"© swisstopo","url":"https://www.swisstopo.admin.ch"},
 {"id":"opentransportdata","applies":"always","text":"opentransportdata.swiss","url":"https://opentransportdata.swiss"},
-{"id":"google","applies":"when the answer carries the header cnvg-source: google","text":"Google","url":"https://developers.google.com/maps/documentation/routes/policies","note":"Show Google's attribution and logo as its policies require; transit legs carry agencyName and agencyUrl, which must be shown too. Google content must not be shown on a non-Google map and must not be stored."}
+{"id":"google","applies":"when the answer carries the header cnvg-source: google","text":"Google","url":"https://developers.google.com/maps/documentation/routes/policies","note":"Show Google's attribution as its policies require; transit legs carry agencyName and agencyUrl, which are shown too."}
 ]}"#;
 
 /// Where an answer came from, sent as the `cnvg-source` header.
@@ -54,50 +61,66 @@ impl Source {
     }
 }
 
+/// Identical in-flight requests share one upstream call.
+type Flights<T> = Mutex<HashMap<String, Arc<OnceCell<T>>>>;
+
 struct State {
     cfg: Config,
     http: reqwest::Client,
     cache: Option<Cache>,
-    version: Option<Version>,
+    serving: Option<Serving>,
+    manifest: Mutex<Option<(PathBuf, SystemTime, Option<Window>)>>,
+    motis_flights: Flights<Result<Upstream, Failure>>,
+    google_flights: Flights<Option<Upstream>>,
 }
 
-/// The data version: a hash of the bundle's manifest, re-read when the file changes. MOTIS answers are cached
-/// under it, so a new bundle makes every old entry unreachable (and prunes them).
-struct Version {
+/// What MOTIS really serves, as `nixgeo-serve` reports it once MOTIS answers (`CNVG_SERVING_PATH`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Served {
+    version: String,
+    bundle: Option<PathBuf>,
+}
+
+fn read_served(path: &Path) -> Option<(SystemTime, Served)> {
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let version = v.get("data_version")?.as_str()?.trim().to_string();
+    let bundle = v.get("bundle").and_then(Value::as_str).map(PathBuf::from);
+    (!version.is_empty()).then_some((mtime, Served { version, bundle }))
+}
+
+/// The serving file, re-read when it changes. MOTIS answers are cached under its `data_version`, so a new
+/// bundle makes every old entry unreachable (and prunes them).
+struct Serving {
     path: PathBuf,
-    seen: Mutex<Option<(SystemTime, String)>>,
+    seen: Mutex<Option<(SystemTime, Served)>>,
 }
 
-/// FNV-1a 64 over the manifest bytes: stable across builds, no dependency.
-pub fn data_version(bytes: &[u8]) -> String {
-    let h = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    format!("{h:016x}")
-}
-
-impl Version {
-    async fn current(&self, cache: &Cache) -> Option<String> {
-        let mtime = tokio::fs::metadata(&self.path)
-            .await
-            .ok()?
-            .modified()
-            .ok()?;
-        if let Some((t, v)) = self.seen.lock().ok()?.as_ref()
+impl Serving {
+    /// The current data version, or `None` when the file is missing or unreadable (nothing is then cached).
+    async fn current(&self, cache: &Cache) -> Option<Served> {
+        let path = self.path.clone();
+        let mtime = tokio::fs::metadata(&path).await.ok()?.modified().ok()?;
+        if let Some((t, s)) = self.seen.lock().ok()?.as_ref()
             && *t == mtime
         {
-            return Some(v.clone());
+            return Some(s.clone());
         }
-        let v = data_version(&tokio::fs::read(&self.path).await.ok()?);
-        let prev = self.seen.lock().ok()?.replace((mtime, v.clone()));
-        if prev.is_some_and(|(_, old)| old != v) {
-            let (c, keep) = (cache.clone(), v.clone());
-            let gone = tokio::task::spawn_blocking(move || c.prune(Some(&keep)))
-                .await
-                .unwrap_or(0);
-            eprintln!("cnvg: data version changed, pruned {gone} cached answers");
+        let (mtime, now) = tokio::task::spawn_blocking(move || read_served(&path))
+            .await
+            .ok()??;
+        let prev = self.seen.lock().ok()?.replace((mtime, now.clone()));
+        if prev.is_some_and(|(_, old)| old.version != now.version) {
+            // The sweep runs in the background: no request waits for it.
+            let (c, keep) = (cache.clone(), now.version.clone());
+            tokio::task::spawn_blocking(move || {
+                eprintln!(
+                    "cnvg: data version changed, pruned {} cached answers",
+                    c.prune(Some(&keep))
+                );
+            });
         }
-        Some(v)
+        Some(now)
     }
 }
 
@@ -109,15 +132,17 @@ fn now_secs() -> u64 {
 }
 
 /// A MOTIS (or Google) answer: status, a few headers and the untouched body.
+#[derive(Clone)]
 struct Upstream {
     status: StatusCode,
     headers: Vec<(HeaderName, HeaderValue)>,
     body: Vec<u8>,
-    /// `Some(true)` served from the cache, `Some(false)` the cache was consulted and missed, `None` no cache.
+    /// `Some(true)` served from the cache, `Some(false)` the cache was consulted and missed, `None` not cached.
     cached: Option<bool>,
 }
 
 /// Why a call to MOTIS failed.
+#[derive(Clone, Copy)]
 enum Failure {
     Timeout,
     Other,
@@ -135,23 +160,28 @@ const PASSED_HEADERS: [&str; 8] = [
     "access-control-allow-origin",
 ];
 
-/// Builds the router, or says why not (an unusable cache file). Everything that is not one of our endpoints is a 404.
+/// Validators and freshness headers are not replayed from the cache: they described the moment of storage.
+const NOT_REPLAYED: [&str; 4] = ["cache-control", "etag", "last-modified", "expires"];
+
+/// Builds the router, or says why not: an unusable cache file (corrupt, unwritable, or held open by another
+/// process) is an error, and the binary exits with status 2 at startup. Everything that is not one of our
+/// endpoints is a 404.
 pub fn try_router(cfg: Config) -> Result<Router, String> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs))
         .build()
         .map_err(|e| e.to_string())?;
     let cache = cfg.cache_path.as_deref().map(Cache::open).transpose()?;
-    let version = cfg.manifest_path.clone().map(|path| Version {
+    let serving = cfg.serving_path.clone().map(|path| Serving {
+        seen: Mutex::new(read_served(&path)),
         path,
-        seen: Mutex::new(None),
     });
     if let Some(c) = &cache {
-        // Startup housekeeping: drop MOTIS answers of other data versions and expired Google answers.
-        let keep = version
+        // Startup housekeeping: drop MOTIS answers of other data versions and expired Google answers. With no
+        // readable serving file the version is unknown, and MOTIS answers are left alone (and unused).
+        let keep = serving
             .as_ref()
-            .and_then(|v| std::fs::read(&v.path).ok())
-            .map(|b| data_version(&b));
+            .and_then(|s| s.seen.lock().ok()?.as_ref().map(|(_, v)| v.version.clone()));
         eprintln!(
             "cnvg: cache pruned {} entries at startup",
             c.prune(keep.as_deref())
@@ -161,7 +191,10 @@ pub fn try_router(cfg: Config) -> Result<Router, String> {
         cfg,
         http,
         cache,
-        version,
+        serving,
+        manifest: Mutex::new(None),
+        motis_flights: Mutex::new(HashMap::new()),
+        google_flights: Mutex::new(HashMap::new()),
     });
     Ok(
         Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
@@ -174,6 +207,55 @@ pub fn try_router(cfg: Config) -> Result<Router, String> {
 /// Like [`try_router`], for callers that cannot continue without one.
 pub fn router(cfg: Config) -> Router {
     try_router(cfg).expect("router")
+}
+
+/// Runs `work` once for all concurrent callers with the same key; the others wait and get a copy of its result.
+/// The entry is removed when the call is done, so this is deduplication of work in flight, not a cache.
+async fn single<T: Clone>(flights: &Flights<T>, key: String, work: impl Future<Output = T>) -> T {
+    let cell = flights
+        .lock()
+        .ok()
+        .map(|mut m| m.entry(key.clone()).or_default().clone());
+    let Some(cell) = cell else { return work.await };
+    let out = cell.get_or_init(|| work).await.clone();
+    if let Ok(mut m) = flights.lock()
+        && m.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell))
+    {
+        m.remove(&key);
+    }
+    out
+}
+
+/// The bundle's timetable window, from the configured manifest or `<bundle>/manifest.json` of the serving file.
+/// Re-read when the file changes. `None` means plan times are never shifted.
+async fn window(st: &State) -> Option<Window> {
+    let path = match &st.cfg.manifest_path {
+        Some(p) => p.clone(),
+        None => {
+            let (s, c) = (st.serving.as_ref()?, st.cache.as_ref()?);
+            s.current(c).await?.bundle?.join("manifest.json")
+        }
+    };
+    let mtime = tokio::fs::metadata(&path).await.ok()?.modified().ok()?;
+    if let Some((p, t, w)) = st.manifest.lock().ok()?.as_ref()
+        && *p == path
+        && *t == mtime
+    {
+        return w.clone();
+    }
+    let w = tokio::fs::read(&path)
+        .await
+        .ok()
+        .and_then(|b| Window::from_manifest(&b));
+    *st.manifest.lock().ok()? = Some((path, mtime, w.clone()));
+    w
+}
+
+fn rfc3339(t: i64) -> Option<String> {
+    OffsetDateTime::from_unix_timestamp(t)
+        .ok()?
+        .format(&Rfc3339)
+        .ok()
 }
 
 async fn handle(st: &State, method: Method, uri: Uri, headers: HeaderMap) -> Response {
@@ -202,27 +284,56 @@ async fn handle(st: &State, method: Method, uri: Uri, headers: HeaderMap) -> Res
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         return r;
     }
-    let mut q = Query::parse(uri.query());
+    let q = Query::parse(uri.query());
     // `cnvgFinal=true` marks a finished search (not a keystroke); it is ours and is not sent to MOTIS.
     let final_search = q.get("cnvgFinal") == Some("true");
-    let forwarded = if q.get("cnvgFinal").is_some() {
-        q.without("cnvgFinal");
-        Some(q.encode())
+    let mut qm = q.clone();
+    qm.without("cnvgFinal");
+    // A transit request outside the bundle's timetable window (or on a gap day) is asked for the same weekday
+    // and clock time inside it; the answer is shifted back below.
+    let mut shift: Option<(i64, i64)> = None;
+    if path == PLAN
+        && qm.plan_kind() == PlanKind::Transit
+        && qm.get("pageCursor").is_none()
+        && let Some(t) = qm
+            .get("time")
+            .and_then(|t| OffsetDateTime::parse(t.trim(), &Rfc3339).ok())
+            .map(|d| d.unix_timestamp())
+        && let Some(w) = window(st).await
+        && let Some((delta, weeks)) = w.shift_into(t)
+        && let Some(shifted) = rfc3339(t + delta)
+    {
+        qm.set("time", &shifted);
+        shift = Some((delta, weeks));
+    }
+    let forwarded = if shift.is_some() || q.get("cnvgFinal").is_some() {
+        Some(qm.encode())
     } else {
         uri.query().map(str::to_string)
     };
-    let first = match fetch(st, path, &q, forwarded.as_deref()).await {
+    let first = match fetch(st, path, &qm, forwarded.as_deref()).await {
         Ok(u) => u,
         Err(Failure::Timeout) => return plain(StatusCode::GATEWAY_TIMEOUT, "motis timed out\n"),
         Err(Failure::Other) => return plain(StatusCode::BAD_GATEWAY, "motis unreachable\n"),
     };
-    let (up, source) = match path {
-        PLAN if first.status == StatusCode::OK => plan_fallback(st, &q, first).await,
+    let (mut up, source) = match path {
+        PLAN if first.status == StatusCode::OK => plan_fallback(st, &q, &qm, first).await,
         GEOCODE if first.status == StatusCode::OK && final_search => {
             geocode_fallback(st, &q, first).await
         }
         _ => (first, Source::Motis),
     };
+    // A Google answer was asked for the caller's own time; a MOTIS answer is shifted back.
+    if let Some((delta, weeks)) = shift
+        && source != Source::Google
+        && up.status == StatusCode::OK
+    {
+        up.body = window::unshift(&up.body, delta, q.get("time").unwrap_or(""));
+        if let Ok(v) = HeaderValue::from_str(&format!("{:+}d", weeks * 7)) {
+            up.headers
+                .push((HeaderName::from_static("cnvg-time-shift"), v));
+        }
+    }
     eprintln!("cnvg: {path} {} {}", up.status.as_u16(), source.as_str());
     respond(up, source)
 }
@@ -276,6 +387,7 @@ fn from_entry(e: Entry, cached: Option<bool>) -> Upstream {
     let headers = e
         .headers
         .iter()
+        .filter(|(k, _)| !NOT_REPLAYED.contains(&k.as_str()))
         .filter_map(|(k, v)| {
             Some((
                 HeaderName::from_bytes(k.as_bytes()).ok()?,
@@ -291,28 +403,35 @@ fn from_entry(e: Entry, cached: Option<bool>) -> Upstream {
     }
 }
 
-/// A MOTIS call, through the cache when there is one, the data version is known and the request is cacheable.
-/// Entries have no expiry: they die with the data version.
+/// A MOTIS call. Identical requests in flight share one call. It goes through the cache when there is one, the
+/// serving file gives a data version and the request is cacheable; entries have no expiry and die with the
+/// data version.
 async fn fetch(st: &State, path: &str, q: &Query, raw: Option<&str>) -> Result<Upstream, Failure> {
-    let (Some(cache), Some(ver)) = (&st.cache, &st.version) else {
-        return fetch_raw(st, path, raw).await;
-    };
-    let key = match ver.current(cache).await {
-        Some(v) if cacheable(path, q) => Some(format!("m|{v}|{}", q.cache_key(path))),
+    let key = match (&st.cache, &st.serving) {
+        (Some(c), Some(s)) if cacheable(path, q) => s
+            .current(c)
+            .await
+            .map(|v| format!("m|{}|{}", v.version, q.cache_key(path))),
         _ => None,
     };
-    let Some(key) = key else {
-        return fetch_raw(st, path, raw).await;
-    };
-    if let Some(e) = cache.get(key.clone()).await {
-        return Ok(from_entry(e, Some(true)));
-    }
-    let mut up = fetch_raw(st, path, raw).await?;
-    up.cached = Some(false);
-    if up.status == StatusCode::OK {
-        cache.put(key, to_entry(&up, 0)).await;
-    }
-    Ok(up)
+    let flight = key
+        .clone()
+        .unwrap_or_else(|| format!("u|{path}?{}", raw.unwrap_or("")));
+    single(&st.motis_flights, flight, async {
+        let (Some(cache), Some(key)) = (&st.cache, key) else {
+            return fetch_raw(st, path, raw).await;
+        };
+        if let Some(e) = cache.get(key.clone()).await {
+            return Ok(from_entry(e, Some(true)));
+        }
+        let mut up = fetch_raw(st, path, raw).await?;
+        up.cached = Some(false);
+        if up.status == StatusCode::OK {
+            cache.put(key, to_entry(&up, 0)).await;
+        }
+        Ok(up)
+    })
+    .await
 }
 
 async fn fetch_raw(st: &State, path: &str, query: Option<&str>) -> Result<Upstream, Failure> {
@@ -349,7 +468,7 @@ async fn fetch_raw(st: &State, path: &str, query: Option<&str>) -> Result<Upstre
     })
 }
 
-async fn read_secret(path: &std::path::Path) -> Option<String> {
+async fn read_secret(path: &Path) -> Option<String> {
     tokio::fs::read_to_string(path)
         .await
         .ok()
@@ -413,73 +532,84 @@ pub fn geocode_missed(body: &[u8]) -> bool {
     serde_json::from_slice::<Vec<IgnoredAny>>(body).is_ok_and(|v| v.is_empty())
 }
 
-/// The headers of a Google answer: JSON, and for downstream caches either `no-store` (when configured) or a
-/// `max-age` that cannot outlive the cached entry.
-fn google_headers(cfg: &Config, cache: bool, remaining: u64) -> Vec<(HeaderName, HeaderValue)> {
+/// The headers of a Google answer: JSON, and for downstream caches `no-store` (when configured) or, only when
+/// the answer really is stored, a `max-age` that cannot outlive the entry. An answer that is not stored says
+/// nothing about freshness.
+fn google_headers(cfg: &Config, stored: bool, remaining: u64) -> Vec<(HeaderName, HeaderValue)> {
     let mut h = vec![(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     )];
     if cfg.google_no_store {
         h.push((header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
-    } else if cache && let Ok(v) = HeaderValue::from_str(&format!("max-age={remaining}")) {
+    } else if stored && let Ok(v) = HeaderValue::from_str(&format!("max-age={remaining}")) {
         h.push((header::CACHE_CONTROL, v));
     }
     h
 }
 
-/// Runs one Google call, through the cache. The answer is keyed by the normalised request and lives for the
-/// configured TTL. The outcome class is logged (never a payload).
+/// Runs one Google call, through the cache and single-flight: identical requests in flight share one call. The
+/// answer is keyed by the normalised request and lives for the configured TTL. The outcome class is logged
+/// (never a payload).
 async fn google_call(
     st: &State,
     path: &str,
     q: &Query,
-    call: impl std::future::Future<Output = Outcome>,
+    call: impl Future<Output = Outcome>,
 ) -> Option<Upstream> {
     let key = st
         .cache
         .as_ref()
         .filter(|_| cacheable(path, q))
         .map(|_| format!("g|{}", q.cache_key(path)));
-    if let (Some(c), Some(k)) = (&st.cache, &key)
-        && let Some(e) = c.get(k.clone()).await
-    {
-        let remaining = e.expiry.saturating_sub(now_secs());
-        return Some(Upstream {
-            status: StatusCode::OK,
-            headers: google_headers(&st.cfg, true, remaining),
-            body: e.body,
-            cached: Some(true),
-        });
-    }
-    match call.await {
-        Outcome::Found(body) => {
-            let ttl = st.cfg.google_cache_ttl_secs;
-            if let (Some(c), Some(k)) = (&st.cache, key) {
-                let entry = Entry {
-                    expiry: now_secs() + ttl,
-                    headers: vec![],
-                    body: body.clone(),
-                };
-                c.put(k, entry).await;
-            }
-            let cached = st.cache.is_some().then_some(false);
-            Some(Upstream {
+    let flight = key
+        .clone()
+        .unwrap_or_else(|| format!("gu|{}", q.cache_key(path)));
+    single(&st.google_flights, flight, async {
+        if let (Some(c), Some(k)) = (&st.cache, &key)
+            && let Some(e) = c.get(k.clone()).await
+        {
+            let remaining = e.expiry.saturating_sub(now_secs());
+            return Some(Upstream {
                 status: StatusCode::OK,
-                headers: google_headers(&st.cfg, st.cache.is_some(), ttl),
-                body,
-                cached,
-            })
+                headers: google_headers(&st.cfg, true, remaining),
+                body: e.body,
+                cached: Some(true),
+            });
         }
-        Outcome::Nothing => {
-            eprintln!("cnvg: google found nothing");
-            None
+        match call.await {
+            Outcome::Found(body) => {
+                let ttl = st.cfg.google_cache_ttl_secs;
+                let stored = key.is_some();
+                if let (Some(c), Some(k)) = (&st.cache, key) {
+                    c.put(
+                        k,
+                        Entry {
+                            expiry: now_secs() + ttl,
+                            headers: vec![],
+                            body: body.clone(),
+                        },
+                    )
+                    .await;
+                }
+                Some(Upstream {
+                    status: StatusCode::OK,
+                    headers: google_headers(&st.cfg, stored, ttl),
+                    body,
+                    cached: stored.then_some(false),
+                })
+            }
+            Outcome::Nothing => {
+                eprintln!("cnvg: google found nothing");
+                None
+            }
+            Outcome::Unavailable(why) => {
+                eprintln!("cnvg: google unavailable: {why}");
+                None
+            }
         }
-        Outcome::Unavailable(why) => {
-            eprintln!("cnvg: google unavailable: {why}");
-            None
-        }
-    }
+    })
+    .await
 }
 
 /// MOTIS's degraded variant of a plan request, if there is one.
@@ -522,13 +652,15 @@ pub fn degraded_plan(q: &Query) -> Option<(Query, Source)> {
     }
 }
 
-async fn plan_fallback(st: &State, q: &Query, first: Upstream) -> (Upstream, Source) {
-    let kind = q.plan_kind();
+/// `q` is the caller's request (Google is asked for its own time); `qm` is what MOTIS was asked (possibly
+/// shifted into the timetable window), and the degraded variant is built from it.
+async fn plan_fallback(st: &State, q: &Query, qm: &Query, first: Upstream) -> (Upstream, Source) {
+    let kind = qm.plan_kind();
     if !plan_missed(&first.body, kind) {
         return (first, Source::Motis);
     }
     if let Some(keyfile) = &st.cfg.google_key_file
-        && let Some(req) = google::plan_request(q, time::OffsetDateTime::now_utc().unix_timestamp())
+        && let Some(req) = google::plan_request(q, OffsetDateTime::now_utc().unix_timestamp())
     {
         let live = async {
             match read_secret(keyfile).await {
@@ -540,7 +672,7 @@ async fn plan_fallback(st: &State, q: &Query, first: Upstream) -> (Upstream, Sou
             return (up, Source::Google);
         }
     }
-    let Some((alt, source)) = degraded_plan(q) else {
+    let Some((alt, source)) = degraded_plan(qm) else {
         return (first, Source::Motis);
     };
     match fetch(st, PLAN, &alt, Some(&alt.encode())).await {

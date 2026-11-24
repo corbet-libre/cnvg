@@ -11,7 +11,7 @@ pub const PROVISIONAL_TIMEOUT_SECS: u64 = 60;
 /// Public default for [`Config::google_cache_ttl_secs`]: 30 days. Operators set their own value.
 pub const DEFAULT_GOOGLE_CACHE_TTL_SECS: u64 = 30 * 24 * 3600;
 
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 11] = [
     "CNVG_MOTIS_URL",
     "CNVG_LISTEN",
     "CNVG_GOOGLE_KEY_FILE",
@@ -19,6 +19,7 @@ const KEYS: [&str; 10] = [
     "CNVG_AUTH",
     "CNVG_TIMEOUT_SECS",
     "CNVG_CACHE_PATH",
+    "CNVG_SERVING_PATH",
     "CNVG_MANIFEST_PATH",
     "CNVG_GOOGLE_CACHE_TTL",
     "CNVG_GOOGLE_NO_STORE",
@@ -39,8 +40,12 @@ pub struct Config {
     pub timeout_secs: u64,
     /// Path of the persistent cache (an embedded database file). `None` disables caching altogether.
     pub cache_path: Option<PathBuf>,
-    /// The data bundle's manifest. Its content identifies the data version that MOTIS answers are cached
-    /// under; without it MOTIS answers are not cached (the version is unknown).
+    /// The file nixgeo's `nixgeo-serve` writes once MOTIS answers: `{"data_version", "bundle", "started_at"}`.
+    /// `data_version` is the version MOTIS answers are cached under, re-read when the file changes. Without it
+    /// MOTIS answers are not cached (the version is unknown).
+    pub serving_path: Option<PathBuf>,
+    /// The bundle manifest to read the timetable window and gap days from. Defaults to `<bundle>/manifest.json`
+    /// of the serving file. Without a window, plan times are never shifted.
     pub manifest_path: Option<PathBuf>,
     /// How long a cached Google answer lives, in seconds. Operators set this and comply with their
     /// provider's terms; the public default is 30 days.
@@ -63,6 +68,7 @@ impl Config {
             token_file: None,
             timeout_secs: PROVISIONAL_TIMEOUT_SECS,
             cache_path: None,
+            serving_path: None,
             manifest_path: None,
             google_cache_ttl_secs: DEFAULT_GOOGLE_CACHE_TTL_SECS,
             google_no_store: false,
@@ -117,8 +123,9 @@ impl Config {
         }
         cfg.cache_path = vars.get("CNVG_CACHE_PATH").map(PathBuf::from);
         cfg.manifest_path = vars.get("CNVG_MANIFEST_PATH").map(PathBuf::from);
-        if cfg.manifest_path.is_some() && cfg.cache_path.is_none() {
-            return Err("CNVG_MANIFEST_PATH needs CNVG_CACHE_PATH".into());
+        cfg.serving_path = vars.get("CNVG_SERVING_PATH").map(PathBuf::from);
+        if cfg.serving_path.is_some() && cfg.cache_path.is_none() {
+            return Err("CNVG_SERVING_PATH needs CNVG_CACHE_PATH".into());
         }
         if let Some(v) = vars.get("CNVG_GOOGLE_CACHE_TTL") {
             cfg.google_cache_ttl_secs = parse_duration(v).ok_or(
@@ -255,7 +262,7 @@ mod tests {
             ),
             (None, DEFAULT_GOOGLE_CACHE_TTL_SECS, false)
         );
-        let cfg = vars(&format!("{base}CNVG_CACHE_PATH=/c.redb\nCNVG_MANIFEST_PATH=/m.json\nCNVG_GOOGLE_CACHE_TTL=7d\nCNVG_GOOGLE_NO_STORE=true\n")).unwrap();
+        let cfg = vars(&format!("{base}CNVG_CACHE_PATH=/c.redb\nCNVG_SERVING_PATH=/s.json\nCNVG_MANIFEST_PATH=/m.json\nCNVG_GOOGLE_CACHE_TTL=7d\nCNVG_GOOGLE_NO_STORE=true\n")).unwrap();
         assert_eq!(
             (
                 cfg.google_cache_ttl_secs,

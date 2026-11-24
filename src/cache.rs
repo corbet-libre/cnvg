@@ -81,7 +81,8 @@ impl Cache {
         Ok(Cache { db: Arc::new(db) })
     }
 
-    /// Looks a key up. Dead (expired) entries are removed and reported as absent.
+    /// Looks a key up. Dead (expired) entries are removed (after checking again inside the write, so a fresh
+    /// entry stored in between survives) and reported as absent.
     pub async fn get(&self, key: String) -> Option<Entry> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
@@ -92,7 +93,15 @@ impl Cache {
                 drop((t, r));
                 if let Ok(w) = db.begin_write() {
                     if let Ok(mut t) = w.open_table(TABLE) {
-                        let _ = t.remove(key.as_bytes());
+                        let still_dead = t
+                            .get(key.as_bytes())
+                            .ok()
+                            .flatten()
+                            .and_then(|v| Entry::decode(v.value()))
+                            .is_none_or(|e| e.dead(now()));
+                        if still_dead {
+                            let _ = t.remove(key.as_bytes());
+                        }
                     }
                     let _ = w.commit();
                 }
@@ -105,23 +114,27 @@ impl Cache {
         .flatten()
     }
 
-    /// Stores an entry. A failed write only means a later miss.
+    /// Stores an entry. A failed write only means a later miss, and is logged (the class, never the content).
     pub async fn put(&self, key: String, entry: Entry) {
         let db = self.db.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let mut w = db.begin_write().ok()?;
-            // A cache needs no fsync per answer; a crash loses at most the newest entries.
-            w.set_durability(redb::Durability::None).ok()?;
-            w.open_table(TABLE)
-                .ok()?
-                .insert(key.as_bytes(), entry.encode().as_slice())
-                .ok()?;
-            w.commit().ok()
+        let done = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let mut w = db.begin_write()?;
+            // A cache needs no fsync per answer; a crash or node loss may drop the newest entries.
+            w.set_durability(redb::Durability::None)?;
+            w.open_table(TABLE)?
+                .insert(key.as_bytes(), entry.encode().as_slice())?;
+            w.commit()?;
+            Ok(())
         })
         .await;
+        if !matches!(done, Ok(Ok(()))) {
+            eprintln!("cnvg: cache write failed");
+        }
     }
 
-    /// Removes MOTIS entries of every data version except `keep`, and expired Google entries. Returns how many.
+    /// Removes expired Google entries and, when `keep` names the current data version, MOTIS entries of every
+    /// other version. With `None` MOTIS entries are left alone (the version is unknown, so nothing is known to
+    /// be stale). Returns how many were removed.
     pub fn prune(&self, keep: Option<&str>) -> usize {
         let t0 = now();
         let live = keep.map(|v| format!("m|{v}|"));
@@ -134,8 +147,9 @@ impl Cache {
             if let Ok(iter) = t.iter() {
                 for kv in iter.flatten() {
                     let (k, v) = (kv.0.value(), kv.1.value());
-                    let stale_motis = k.starts_with(b"m|")
-                        && !live.as_ref().is_some_and(|l| k.starts_with(l.as_bytes()));
+                    let stale_motis = live
+                        .as_ref()
+                        .is_some_and(|l| k.starts_with(b"m|") && !k.starts_with(l.as_bytes()));
                     let dead_google =
                         k.starts_with(b"g|") && Entry::decode(v).is_none_or(|e| e.dead(t0));
                     if stale_motis || dead_google {

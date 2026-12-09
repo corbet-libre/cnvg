@@ -1,4 +1,4 @@
-# Contributor License Agreement (Einseiter)
+# Contributor License Agreement (one-pager)
 
 Thank you for contributing. This one page keeps reuse simple for everyone.
 
@@ -20,5 +20,5 @@ Thank you for contributing. This one page keeps reuse simple for everyone.
    beyond that while the project is small; acceptances are recorded by
    the maintainer.
 
-Questions: ask before contributing — lieber einmal gefragt als später
-umgebaut.
+Questions: ask before contributing — better to ask once than to rebuild
+later.
